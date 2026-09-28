@@ -1,0 +1,195 @@
+import { Chess } from 'chess.js';
+import { gradeFor, accuracyFromMoves, gradeCounts, type Grade } from './grades';
+import { commentFor } from './commentary';
+import { detectOpening } from './openings';
+
+export type PlyAnalysis = {
+  grade: Grade;
+  cpl: number;
+  bestCp: number;
+  playedCp: number;
+  playedSan: string;
+  bestSan: string;
+  bestFrom: string;
+  bestTo: string;
+  comment: string;
+  isMoverWhite: boolean;
+};
+
+export type GameReport = {
+  plies: PlyAnalysis[];
+  accuracy: { w: number; b: number };
+  counts: { w: Record<Grade, number>; b: Record<Grade, number> };
+  opening: string | null;
+};
+
+type AnalyzeResponse = {
+  fen: string;
+  best: { from: string; to: string } | null;
+  moves: Array<{ from: string; to: string; san: string; score: number }>;
+};
+
+const PIECE_MATERIAL: Record<string, number> = { p: 100, n: 300, b: 300, r: 500, q: 900 };
+
+// Time budget per analyzed position (ms). Exact root scores (full-window
+// search per move) need depth 2 to be reachable — measured at ~1.2-1.5s on
+// chess.js — so the historical 400ms budget (which only completed depth 1)
+// was raised to the smallest value that reliably completes depth 2.
+const ANALYZE_PLY_MS = 1500;
+
+let worker: Worker | null = null;
+
+function getWorker(): Worker | null {
+  try {
+    if (!worker) {
+      worker = new Worker(new URL('../engine/chessEngine.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+    }
+    return worker;
+  } catch {
+    return null;
+  }
+}
+
+function requestAnalysis(
+  engine: Worker,
+  fen: string,
+  maxTimeMs: number,
+): Promise<AnalyzeResponse | null> {
+  return new Promise((resolve) => {
+    const onMessage = (e: MessageEvent<AnalyzeResponse>) => {
+      if (e.data.fen !== fen) return; // stale; keep waiting for ours
+      engine.removeEventListener('message', onMessage);
+      resolve(e.data);
+    };
+    engine.addEventListener('message', onMessage);
+    engine.postMessage({ mode: 'analyze', fen, maxTimeMs });
+    // Watchdog: normally far beyond the engine budget, but prevents a lost
+    // reply from hanging the whole analysis.
+    setTimeout(() => {
+      engine.removeEventListener('message', onMessage);
+      resolve(null);
+    }, Math.max(15000, maxTimeMs * 10));
+  });
+}
+
+/**
+ * Analyzes every position of a game, one ply at a time, through the engine
+ * worker. `fens[i]` is the position *before* ply i. Cancellation via flag.
+ */
+export async function analyzeGame(
+  fens: string[],
+  sanHistory: string[],
+  onProgress: (done: number, total: number) => void,
+  cancelled: { value: boolean },
+  // Optional per-position engine budget override (test seam); production
+  // analysis always uses the default.
+  maxTimeMs: number = ANALYZE_PLY_MS,
+): Promise<GameReport | null> {
+  const engine = getWorker();
+  if (!engine) return null;
+  const total = Math.min(fens.length, sanHistory.length);
+  if (total === 0) return null;
+
+  const plies: PlyAnalysis[] = [];
+
+  for (let ply = 0; ply < total; ply++) {
+    if (cancelled.value) return null;
+    const fen = fens[ply];
+    const response = await requestAnalysis(engine, fen, maxTimeMs);
+    if (cancelled.value) return null;
+    if (!response) return null;
+
+    const game = new Chess(fen);
+    const played = sanHistory[ply];
+    const moverColor = ply % 2 === 0 ? 'w' : 'b';
+    const bestScore = response.best ? response.moves[0]?.score ?? 0 : 0;
+    const playedEntry =
+      response.moves.find((m) => m.san === played) ?? response.moves[response.moves.length - 1];
+    const playedScore = playedEntry?.score ?? bestScore;
+    const cpl =
+      Number.isFinite(bestScore) && Number.isFinite(playedScore)
+        ? Math.max(0, bestScore - playedScore)
+        : 0;
+
+    const isMateScore = (score: number) => Math.abs(score) >= 90000;
+    const missedMate = isMateScore(bestScore) && bestScore >= 90000 && cpl > 50;
+    // Only blame a move for allowing mate when avoiding it was possible:
+    // if the best available score was already a forced mate against the
+    // mover, the mate was unavoidable regardless of the move played.
+    const allowedMate = playedScore <= -90000 && bestScore > -90000;
+
+    const mover = new Chess(fen);
+    const playedMove = mover.moves({ verbose: true }).find((m) => m.san === played);
+    const earlyQueen = playedMove?.piece === 'q' && ply < 12;
+
+    // Brilliant: the played move is essentially the engine's best move AND
+    // it gives up at least 1.5 pawns of material — measured against the
+    // opponent's best reply, found by analyzing the position AFTER the played
+    // move — while the evaluation stays non-negative for the mover.
+    let grade = gradeFor(cpl);
+    if (cpl <= 10 && response.best && playedScore >= 0 && ply + 1 < fens.length) {
+      const after = new Chess(fens[ply + 1]);
+      const capturedByPlayed = playedMove?.captured ? PIECE_MATERIAL[playedMove.captured] ?? 0 : 0;
+      const riskyCapture = after
+        .moves({ verbose: true })
+        .some((m) => m.captured && (PIECE_MATERIAL[m.captured] ?? 0) - capturedByPlayed >= 150);
+      if (riskyCapture) {
+        const reply = await requestAnalysis(engine, fens[ply + 1], maxTimeMs);
+        const replySan = reply?.moves[0]?.san;
+        const replyMove = replySan
+          ? after.moves({ verbose: true }).find((m) => m.san === replySan)
+          : undefined;
+        if (replyMove?.captured) {
+          const sacrificed = (PIECE_MATERIAL[replyMove.captured] ?? 0) - capturedByPlayed;
+          if (sacrificed >= 150) grade = 'brilliant';
+        }
+      }
+    }
+
+    plies.push({
+      grade,
+      cpl,
+      bestCp: bestScore,
+      playedCp: playedScore,
+      playedSan: played,
+      bestSan: response.best ? response.moves[0]?.san ?? played : played,
+      bestFrom: response.best?.from ?? '',
+      bestTo: response.best?.to ?? '',
+      comment: commentFor({
+        ply: ply + 1,
+        grade,
+        san: played,
+        bestSan: response.best ? response.moves[0]?.san ?? played : played,
+        cpl,
+        piece: playedMove?.piece ?? null,
+        isCapture: Boolean(playedMove?.captured),
+        gaveCheck: mover.isCheck(),
+        missedMate,
+        allowedMate,
+        earlyQueen,
+        moverName: moverColor === 'w' ? 'White' : 'Black',
+      }),
+      isMoverWhite: moverColor === 'w',
+    });
+
+    onProgress(ply + 1, total);
+  }
+
+  const whiteMoves = plies.filter((p) => p.isMoverWhite).map((p) => ({ bestCp: p.bestCp, playedCp: p.playedCp }));
+  const blackMoves = plies.filter((p) => !p.isMoverWhite).map((p) => ({ bestCp: p.bestCp, playedCp: p.playedCp }));
+
+  return {
+    plies,
+    accuracy: {
+      w: accuracyFromMoves(whiteMoves),
+      b: accuracyFromMoves(blackMoves),
+    },
+    counts: {
+      w: gradeCounts(plies.filter((p) => p.isMoverWhite).map((p) => p.grade)),
+      b: gradeCounts(plies.filter((p) => !p.isMoverWhite).map((p) => p.grade)),
+    },
+    opening: detectOpening(sanHistory),
+  };
+}
