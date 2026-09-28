@@ -31,13 +31,16 @@ button {
   justify-content: center;
   gap: 24px;
   padding: 24px;
+  max-width: 1300px;
+  margin: 0 auto;
 }
 
 .board-col {
-  width: min(72vh, 92vw, 620px);
+  width: min(78vh, 92vw, 640px);
   display: flex;
   flex-direction: column;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .board-frame {
@@ -146,14 +149,16 @@ button {
 
 /* Sidebar */
 .sidebar {
-  width: 300px;
+  width: clamp(340px, 32vw, 440px);
+  min-width: 340px;
   background: #262522;
   border-radius: 10px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
   align-self: center;
-  max-height: min(72vh, 620px);
+  max-height: min(84vh, 740px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
 }
 
 .status-bar {
@@ -187,9 +192,9 @@ button {
 }
 
 .move-list {
-  flex: 1;
+  flex: 1 1 auto;
   overflow-y: auto;
-  min-height: 120px;
+  min-height: 140px;
 }
 
 .move-list-empty {
@@ -200,7 +205,7 @@ button {
 
 .move-row {
   display: grid;
-  grid-template-columns: 44px 1fr 1fr;
+  grid-template-columns: 50px 1fr 1fr;
   align-items: center;
   font-size: 14px;
 }
@@ -211,13 +216,13 @@ button {
 
 .move-number {
   color: #8a837c;
-  padding: 5px 0 5px 14px;
+  padding: 6px 0 6px 14px;
   font-weight: 600;
   font-size: 12px;
 }
 
 .move-san {
-  padding: 5px 6px;
+  padding: 6px 8px;
   font-weight: 600;
   color: #e8e6e3;
 }
@@ -369,15 +374,21 @@ button {
   .layout {
     flex-direction: column;
     padding: 16px;
+    align-items: center;
+  }
+
+  .board-col {
+    width: min(92vw, 560px);
   }
 
   .sidebar {
-    width: min(92vw, 620px);
-    max-height: 340px;
+    width: min(92vw, 560px);
+    min-width: 0;
+    max-height: 480px;
   }
 
   .move-list {
-    min-height: 60px;
+    min-height: 100px;
   }
 }
 
@@ -431,6 +442,9 @@ button {
   text-align: left;
   cursor: pointer;
   border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .move-btn:hover {
@@ -697,20 +711,33 @@ button {
   padding: 2px 7px;
 }
 
+.training-chip {
+  font-size: 11px;
+  padding: 3px 8px;
+  background: #26c2a3;
+}
+
+.training-chip:hover {
+  background: #34d6b6;
+}
+
 .move-badge {
   font-size: 11px;
   font-weight: 700;
-  margin-left: 4px;
+  margin-left: 2px;
+  display: inline-block;
+  line-height: 1;
 }
 
 .coach-panel {
-  margin: 0 12px;
-  padding: 10px 12px;
+  margin: 4px 12px 8px;
+  padding: 10px 14px;
   background: #2c2a27;
   border: 1px solid #3c3a37;
   border-radius: 8px;
-  max-height: 140px;
+  max-height: 180px;
   overflow-y: auto;
+  flex-shrink: 0;
 }
 
 .coach-panel-head {
@@ -719,6 +746,7 @@ button {
   text-transform: uppercase;
   color: #8a837c;
   margin-bottom: 6px;
+  letter-spacing: 0.5px;
 }
 
 .coach-icon {
@@ -726,9 +754,11 @@ button {
 }
 
 .coach-text {
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: 13.5px;
+  line-height: 1.5;
   color: #e8e6e3;
+  word-break: break-word;
+  overflow-wrap: break-word;
 }
 
 .coach-muted {
@@ -736,26 +766,188 @@ button {
 }
 
 .grade-badge {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   border: 1px solid;
-  border-radius: 8px;
-  padding: 0 7px;
+  border-radius: 6px;
+  padding: 1px 7px;
   font-size: 11px;
   font-weight: 700;
   margin-right: 4px;
+  line-height: 1.3;
 }
 
 .coach-best {
   margin-top: 6px;
   color: #26c2a3;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
 }
 
 .coach-hint {
   margin-top: 6px;
+  font-size: 11.5px;
+  color: #8a837c;
+}
+
+/* Interactive Coach Training */
+.coach-panel-training {
+  max-height: 240px;
+}
+
+.coach-training-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.coach-training-title {
+  display: flex;
+  align-items: center;
+  color: #e8e6e3;
+  font-size: 12px;
+}
+
+.coach-exit-btn {
+  color: #8a837c;
   font-size: 11px;
-  color: #6b655f;
+}
+
+.coach-exit-btn:hover {
+  color: #e86a5e;
+}
+
+.coach-training-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.coach-prompt-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.coach-prompt {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #81b64c;
+}
+
+.attempts-badge {
+  font-size: 11px;
+  font-weight: 700;
+  background: #3c3a37;
+  color: #b3aca6;
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+
+.coach-evaluating {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: #f7c631;
+  font-style: italic;
+  padding: 4px 0;
+}
+
+.spinner-dot {
+  width: 8px;
+  height: 8px;
+  background: #f7c631;
+  border-radius: 50%;
+  animation: pulse 1s infinite alternate;
+}
+
+@keyframes pulse {
+  from { opacity: 0.3; transform: scale(0.8); }
+  to { opacity: 1; transform: scale(1.2); }
+}
+
+.coach-feedback {
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.coach-feedback-success {
+  background: rgba(38, 194, 163, 0.12);
+  border: 1px solid #26c2a3;
+  color: #e8e6e3;
+}
+
+.coach-feedback-retry {
+  background: rgba(247, 198, 49, 0.12);
+  border: 1px solid #f7c631;
+  color: #e8e6e3;
+}
+
+.coach-feedback-exhausted {
+  background: rgba(250, 65, 45, 0.12);
+  border: 1px solid #fa412d;
+  color: #e8e6e3;
+}
+
+.coach-feedback-msg strong {
+  color: #fff;
+}
+
+.coach-solution-details {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.15);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.coach-solution-item {
+  color: #b3aca6;
+}
+
+.solution-label {
+  font-weight: 700;
+  color: #8a837c;
+}
+
+.original-bad-move {
+  text-decoration: line-through;
+  color: #fa412d;
+  font-weight: 700;
+}
+
+.solution-best-move {
+  color: #26c2a3;
+}
+
+.coach-solution-lesson {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #dcd9d4;
+  line-height: 1.4;
+}
+
+.coach-exercise-nav {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.coach-nav-btn {
+  flex: 1;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.training-badge-btn {
+  background: #81b64c !important;
+  color: #fff !important;
 }
 
 /* Coach report modal */

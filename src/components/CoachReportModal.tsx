@@ -7,6 +7,8 @@ type CoachReportModalProps = {
   whiteName: string;
   blackName: string;
   isBotGame: boolean;
+  exerciseCount?: number;
+  onStartTraining?: () => void;
   onReview: () => void;
   onClose: () => void;
 };
@@ -34,6 +36,8 @@ export function CoachReportModal({
   whiteName,
   blackName,
   isBotGame,
+  exerciseCount = 0,
+  onStartTraining,
   onReview,
   onClose,
 }: CoachReportModalProps) {
@@ -55,7 +59,12 @@ export function CoachReportModal({
         {summaryFor && <p className='coach-summary'>{summaryFor}</p>}
 
         <div className='modal-actions'>
-          <button className='btn btn-primary' onClick={onReview}>
+          {exerciseCount > 0 && onStartTraining && (
+            <button className='btn btn-primary' onClick={onStartTraining}>
+              🎯 Practice Mistakes ({exerciseCount})
+            </button>
+          )}
+          <button className={exerciseCount > 0 ? 'btn btn-secondary' : 'btn btn-primary'} onClick={onReview}>
             Review with Coach
           </button>
           <button className='btn btn-secondary' onClick={onClose}>

@@ -11,7 +11,16 @@ import { SettingsPanel } from './components/SettingsPanel';
 import { HistoryPanel, type SavedGame } from './components/HistoryPanel';
 import { CoachReportModal } from './components/CoachReportModal';
 import { CoachPanel } from './components/CoachPanel';
-import { analyzeGame, type GameReport } from './coach/analysis';
+import { analyzeGame, getWorker, requestAnalysis, type GameReport } from './coach/analysis';
+import {
+  selectExercises,
+  evaluateAttempt,
+  scoreOfMove,
+  ATTEMPT_ANALYZE_MS,
+  MAX_ATTEMPTS,
+  type CoachingExercise,
+  type AttemptResult,
+} from './coach/exercises';
 import { THEMES, loadSettings, saveSettings, type Settings } from './settings';
 import { playSound } from './sounds';
 
@@ -89,8 +98,31 @@ export default function App() {
   );
   const [reportOpen, setReportOpen] = useState(false);
 
+  // Interactive training state
+  const [exercises, setExercises] = useState<CoachingExercise[]>([]);
+  const [currentExerciseIndex, setCurrentExerciseIndex] = useState<number | null>(null);
+  const [exerciseAttemptCount, setExerciseAttemptCount] = useState<number>(0);
+  const [exerciseAttemptResult, setExerciseAttemptResult] = useState<AttemptResult | null>(null);
+  const [isEvaluatingAttempt, setIsEvaluatingAttempt] = useState<boolean>(false);
+  const [exerciseFen, setExerciseFen] = useState<string | null>(null);
+  const [exerciseLastMove, setExerciseLastMove] = useState<{ from: Square; to: Square } | null>(null);
+  const [awaitingExerciseReset, setAwaitingExerciseReset] = useState<boolean>(false);
+
   const cancelAnalysisRef = useRef({ value: false });
   const analyzedPgnRef = useRef<string | null>(null);
+  // Timer that snaps the board back to the exercise position after a wrong try.
+  const exerciseResetTimerRef = useRef<number | null>(null);
+  // Invalidates an in-flight attempt evaluation when the exercise changes.
+  const attemptTokenRef = useRef(0);
+
+  function clearExerciseResetTimer() {
+    if (exerciseResetTimerRef.current !== null) {
+      window.clearTimeout(exerciseResetTimerRef.current);
+      exerciseResetTimerRef.current = null;
+    }
+  }
+
+  useEffect(() => clearExerciseResetTimer, []);
 
   // Coach: analyze the game automatically once it ends.
   useEffect(() => {
@@ -128,8 +160,30 @@ export default function App() {
       setReport(null);
       setAnalysisProgress(null);
       setReportOpen(false);
+      clearExerciseResetTimer();
+      setExercises([]);
+      setCurrentExerciseIndex(null);
+      setExerciseAttemptCount(0);
+      setExerciseAttemptResult(null);
+      setExerciseFen(null);
+      setExerciseLastMove(null);
+      setIsEvaluatingAttempt(false);
+      setAwaitingExerciseReset(false);
     }
   }, [game.result, game.plyCount]);
+
+  // Update exercises when a new report arrives.
+  // In bot games the engine always plays Black, so the human trains White's
+  // mistakes only; in two-player games every mistake is a candidate.
+  useEffect(() => {
+    if (report && game.result) {
+      const isBot = typeof opponent === 'number';
+      setExercises(selectExercises(report, game.positions, 'w', isBot));
+    } else {
+      setExercises([]);
+      setCurrentExerciseIndex(null);
+    }
+  }, [report, game.result, game.positions, opponent]);
 
   const botLevel = typeof opponent === 'number' ? opponent : null;
   const botName = botLevel !== null ? BOTS[botLevel - 1].name : null;
@@ -199,21 +253,57 @@ export default function App() {
   const topName = nameFor(topColor);
   const bottomName = nameFor(bottomColor);
 
-  // The board is only interactive on the human's turn.
-  const interactive =
-    !game.isReviewing && !game.result && !pendingPromotion && !(botLevel !== null && game.turn === 'b');
+  const viewedPlyAnalysis =
+    report && game.isReviewing && game.effectivePly >= 1
+      ? report.plies[game.effectivePly - 1] ?? null
+      : null;
+
+  // Active interactive exercise
+  const currentExercise =
+    currentExerciseIndex !== null && exercises[currentExerciseIndex]
+      ? exercises[currentExerciseIndex]
+      : null;
+  const isTrainingActive = currentExercise !== null;
+
+  // Effective board FEN and turn (switches to the exercise position during training)
+  const displayFen = isTrainingActive && exerciseFen ? exerciseFen : game.viewFen;
+
+  // Side to move on the displayed board.
+  const activeTurn: Color = useMemo(() => {
+    if (!isTrainingActive || !exerciseFen) return game.turn;
+    try {
+      return new Chess(exerciseFen).turn();
+    } catch {
+      return game.turn;
+    }
+  }, [isTrainingActive, exerciseFen, game.turn]);
+
+  // The board is interactive on the human's turn, or in training mode while the
+  // current exercise still accepts an attempt (not evaluating / not snapping back).
+  const exerciseSolved =
+    exerciseAttemptResult?.status === 'success' || exerciseAttemptResult?.status === 'exhausted';
+  const interactive = isTrainingActive
+    ? !isEvaluatingAttempt &&
+      !awaitingExerciseReset &&
+      !exerciseSolved &&
+      !pendingPromotion &&
+      exerciseAttemptCount < MAX_ATTEMPTS
+    : !game.isReviewing &&
+      !game.result &&
+      !pendingPromotion &&
+      !(botLevel !== null && game.turn === 'b');
   const theme = THEMES[settings.theme];
 
   const checkSquare = useMemo(() => {
     let checked: Chess;
     try {
-      checked = new Chess(game.viewFen);
+      checked = new Chess(displayFen);
     } catch {
       return null;
     }
     if (!checked.isCheck()) return null;
     const king = checked.turn() === 'w' ? 'K' : 'k';
-    const rows = game.viewFen.split(' ')[0].split('/');
+    const rows = displayFen.split(' ')[0].split('/');
     for (let r = 0; r < 8; r++) {
       let file = 0;
       for (const ch of rows[r]) {
@@ -226,24 +316,36 @@ export default function App() {
       }
     }
     return null;
-  }, [game.viewFen]);
+  }, [displayFen]);
 
   const legalTargets = useMemo(() => {
     if (!selected || !interactive || !settings.showLegalMoves) {
       return new Map<string, boolean>();
     }
     const map = new Map<string, boolean>();
-    for (const move of game.movesFor(selected)) {
-      map.set(move.to, Boolean(move.captured));
+    if (isTrainingActive && exerciseFen) {
+      try {
+        const testGame = new Chess(exerciseFen);
+        for (const m of testGame.moves({ square: selected, verbose: true })) {
+          map.set(m.to, Boolean(m.captured));
+        }
+      } catch {
+        // invalid fen
+      }
+    } else {
+      for (const move of game.movesFor(selected)) {
+        map.set(move.to, Boolean(move.captured));
+      }
     }
     return map;
-  }, [selected, interactive, settings.showLegalMoves, game.movesFor, game.fen]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selected, interactive, settings.showLegalMoves, isTrainingActive, exerciseFen, game.movesFor, game.fen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const squareStyles = useMemo(() => {
     const styles: Record<string, React.CSSProperties> = {};
-    if (game.viewMove) {
-      styles[game.viewMove.from] = LAST_MOVE_STYLE;
-      styles[game.viewMove.to] = LAST_MOVE_STYLE;
+    const lastM = isTrainingActive ? exerciseLastMove : game.viewMove;
+    if (lastM) {
+      styles[lastM.from] = LAST_MOVE_STYLE;
+      styles[lastM.to] = LAST_MOVE_STYLE;
     }
     if (selected) {
       styles[selected] = SELECTED_STYLE;
@@ -253,15 +355,23 @@ export default function App() {
     }
     if (checkSquare) styles[checkSquare] = CHECK_STYLE;
     return styles;
-  }, [game.viewMove, selected, legalTargets, checkSquare]);
-
-  // Coach: analysis of the move leading to the viewed position + best-move arrow.
-  const viewedPlyAnalysis =
-    report && game.isReviewing && game.effectivePly >= 1
-      ? report.plies[game.effectivePly - 1] ?? null
-      : null;
+  }, [isTrainingActive, exerciseLastMove, game.viewMove, selected, legalTargets, checkSquare]);
 
   const coachArrows = useMemo(() => {
+    // In training the board never leaks the answer before the exercise is over.
+    if (isTrainingActive && currentExercise) {
+      if (exerciseSolved && currentExercise.bestFrom && currentExercise.bestTo) {
+        return [
+          {
+            startSquare: currentExercise.bestFrom,
+            endSquare: currentExercise.bestTo,
+            color: 'rgba(38, 194, 163, 0.85)',
+          },
+        ];
+      }
+      return [];
+    }
+
     if (!viewedPlyAnalysis || !viewedPlyAnalysis.bestFrom) return [];
     return [
       {
@@ -270,7 +380,7 @@ export default function App() {
         color: 'rgba(38, 194, 163, 0.85)',
       },
     ];
-  }, [viewedPlyAnalysis]);
+  }, [isTrainingActive, currentExercise, exerciseSolved, viewedPlyAnalysis]);
 
   // Sounds
   useEffect(() => {
@@ -333,9 +443,10 @@ export default function App() {
     });
   }, [report, game.result, game.getPgn]);
 
-  // Keyboard navigation
+  // Keyboard navigation (disabled while an exercise owns the board).
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (isTrainingActive) return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         game.step(-1);
@@ -352,9 +463,119 @@ export default function App() {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [game.step, game.goToPly, game.goToLive]);
+  }, [game.step, game.goToPly, game.goToLive, isTrainingActive]);
+
+  function resetExerciseAttemptState() {
+    setExerciseAttemptCount(0);
+    setExerciseAttemptResult(null);
+    setIsEvaluatingAttempt(false);
+    setAwaitingExerciseReset(false);
+    setPendingPromotion(null);
+    setSelected(null);
+  }
+
+  /** Opens the exercise at `index`, restoring the position before the mistake. */
+  function startExercise(index: number) {
+    const exercise = exercises[index];
+    if (!exercise) return;
+    attemptTokenRef.current += 1; // drop any in-flight evaluation
+    clearExerciseResetTimer();
+    resetExerciseAttemptState();
+    setCurrentExerciseIndex(index);
+    setExerciseFen(exercise.fenBefore);
+    setExerciseLastMove(null);
+    setReportOpen(false);
+    setShowResultModal(false);
+  }
+
+  /** Leaves training and returns to the untouched post-game review. */
+  function exitTraining() {
+    attemptTokenRef.current += 1; // drop any in-flight evaluation
+    clearExerciseResetTimer();
+    resetExerciseAttemptState();
+    setCurrentExerciseIndex(null);
+    setExerciseFen(null);
+    setExerciseLastMove(null);
+  }
+
+  /**
+   * Scores the user's attempt with the existing engine worker: the position
+   * *before* the original move is analyzed once and the played move's exact
+   * score is read from the same completed iteration, so it is directly
+   * comparable with the `bestCp` stored on the exercise.
+   */
+  async function evaluateExerciseMove(from: Square, to: Square, promotion?: PieceSymbol) {
+    if (!currentExercise || isEvaluatingAttempt || !exerciseFen) return;
+
+    // The attempt is validated with chess.js against the exercise position, so
+    // only legal moves reach the engine.
+    const board = new Chess(exerciseFen);
+    let playedSan: string;
+    try {
+      playedSan = board.move({ from, to, promotion: promotion ?? 'q' }).san;
+    } catch {
+      return;
+    }
+
+    attemptTokenRef.current += 1;
+    const token = attemptTokenRef.current;
+    const exercise = currentExercise;
+
+    setIsEvaluatingAttempt(true);
+    setSelected(null);
+    setPendingPromotion(null);
+    setExerciseLastMove({ from, to });
+    setExerciseFen(board.fen());
+
+    const engine = getWorker();
+    const response = engine
+      ? await requestAnalysis(engine, exercise.fenBefore, ATTEMPT_ANALYZE_MS)
+      : null;
+
+    // The user navigated away / a new game started while the engine was thinking.
+    if (attemptTokenRef.current !== token) return;
+
+    const playedScore = scoreOfMove(response?.moves, playedSan);
+    const freshBestCp = response?.moves?.[0]?.score;
+    const attemptNumber = exerciseAttemptCount + 1;
+    const result = evaluateAttempt(playedSan, playedScore, exercise, attemptNumber, freshBestCp);
+
+    setExerciseAttemptCount(attemptNumber);
+    setExerciseAttemptResult(result);
+    setIsEvaluatingAttempt(false);
+    playSound(result.status === 'success' ? 'move' : 'capture', settings.muted);
+
+    if (result.status === 'retry') {
+      // Show the attempted move briefly, then hand the board back for another try.
+      setAwaitingExerciseReset(true);
+      clearExerciseResetTimer();
+      exerciseResetTimerRef.current = window.setTimeout(() => {
+        exerciseResetTimerRef.current = null;
+        if (attemptTokenRef.current !== token) return;
+        setExerciseFen(exercise.fenBefore);
+        setExerciseLastMove(null);
+        setAwaitingExerciseReset(false);
+      }, 1200);
+    }
+  }
 
   function tryMove(from: Square, to: Square): boolean {
+    if (isTrainingActive) {
+      if (!exerciseFen) return false;
+      const board = new Chess(exerciseFen);
+      const candidates = board
+        .moves({ square: from, verbose: true })
+        .filter((m) => m.to === to);
+      if (candidates.length === 0) return false;
+      if (candidates.some((m) => m.promotion)) {
+        setPendingPromotion({ from, to });
+        return false;
+      }
+      void evaluateExerciseMove(from, to);
+      setSelected(null);
+      return true;
+    }
+
     if (game.isPromotion(from, to)) {
       setPendingPromotion({ from, to });
       return false;
@@ -379,7 +600,7 @@ export default function App() {
       return;
     }
     const pieceColor = piece ? (piece.pieceType[0] as Color) : null;
-    if (pieceColor === game.turn) {
+    if (pieceColor === activeTurn) {
       setSelected(sq === selected ? null : sq);
     } else {
       setSelected(null);
@@ -396,14 +617,18 @@ export default function App() {
     targetSquare: string | null;
   }) {
     if (!interactive || !targetSquare) return false;
-    if (piece.pieceType[0] !== game.turn) return false;
+    if (piece.pieceType[0] !== activeTurn) return false;
     return tryMove(sourceSquare as Square, targetSquare as Square);
   }
 
   function handlePromotionSelect(piece: PieceSymbol) {
     if (pendingPromotion) {
-      game.attemptMove(pendingPromotion.from, pendingPromotion.to, piece);
-      setSelected(null);
+      if (isTrainingActive) {
+        void evaluateExerciseMove(pendingPromotion.from, pendingPromotion.to, piece);
+      } else {
+        game.attemptMove(pendingPromotion.from, pendingPromotion.to, piece);
+        setSelected(null);
+      }
     }
     setPendingPromotion(null);
   }
@@ -493,17 +718,28 @@ export default function App() {
     setConfirmState(null);
   }
 
-  const status = game.isReviewing
-    ? `Reviewing move ${game.effectivePly} of ${game.plyCount}`
-    : game.result
-      ? game.result.winner === null
-        ? `Draw — ${game.result.reason}`
-        : `${game.result.winner === 'w' ? 'White' : 'Black'} wins by ${game.result.reason}`
-      : botThinking
-        ? `${botName} is thinking…`
-        : botLevel !== null
-          ? `Your move${game.inCheck ? ' — Check!' : ''}`
-          : `${game.turn === 'w' ? 'White' : 'Black'} to move${game.inCheck ? ' — Check!' : ''}`;
+  const trainingStatus =
+    exerciseAttemptResult?.status === 'success'
+      ? 'Practice — well played!'
+      : exerciseAttemptResult?.status === 'exhausted'
+        ? 'Practice — solution revealed'
+        : isEvaluatingAttempt
+          ? 'Practice — checking your move…'
+          : `Practice ${(currentExerciseIndex ?? 0) + 1} of ${exercises.length} — what would you play?`;
+
+  const status = isTrainingActive
+    ? trainingStatus
+    : game.isReviewing
+      ? `Reviewing move ${game.effectivePly} of ${game.plyCount}`
+      : game.result
+        ? game.result.winner === null
+          ? `Draw — ${game.result.reason}`
+          : `${game.result.winner === 'w' ? 'White' : 'Black'} wins by ${game.result.reason}`
+        : botThinking
+          ? `${botName} is thinking…`
+          : botLevel !== null
+            ? `Your move${game.inCheck ? ' — Check!' : ''}`
+            : `${game.turn === 'w' ? 'White' : 'Black'} to move${game.inCheck ? ' — Check!' : ''}`;
 
   const confirmCopy: Record<string, { title: string; message: string; label: string; danger: boolean }> = {
     resign: {
@@ -561,7 +797,7 @@ export default function App() {
           <Chessboard
             options={{
               id: 'local-chess',
-              position: game.viewFen,
+              position: displayFen,
               boardOrientation: orientation,
               squareStyles,
               arrows: coachArrows,
@@ -569,7 +805,7 @@ export default function App() {
               darkSquareStyle: { backgroundColor: theme.dark },
               lightSquareStyle: { backgroundColor: theme.light },
               canDragPiece: ({ piece }) =>
-                interactive && piece.pieceType[0] === game.turn,
+                interactive && piece.pieceType[0] === activeTurn,
               onPieceDrop: handlePieceDrop,
               onSquareClick: handleSquareClick,
             }}
@@ -612,6 +848,15 @@ export default function App() {
               🎓
             </button>
           )}
+          {game.result && report && exercises.length > 0 && !isTrainingActive && (
+            <button
+              className='review-chip training-chip'
+              onClick={() => startExercise(0)}
+              title={`Practice mistakes (${exercises.length})`}
+            >
+              🎯 {exercises.length}
+            </button>
+          )}
           <button
             className='gear-btn'
             onClick={() => setSettingsOpen((open) => !open)}
@@ -631,13 +876,22 @@ export default function App() {
           sanHistory={game.sanHistory}
           effectivePly={game.effectivePly}
           onGoToPly={game.goToPly}
-          plies={report?.plies}
+          plies={isTrainingActive ? undefined : report?.plies}
         />
-        {game.isReviewing && report && (
+        {((game.isReviewing && report) || isTrainingActive) && (
           <CoachPanel
             effectivePly={game.effectivePly}
             plyAnalysis={viewedPlyAnalysis}
             analyzing={analysisProgress !== null}
+            exercise={currentExercise}
+            exerciseIndex={currentExerciseIndex ?? 0}
+            totalExercises={exercises.length}
+            attemptCount={exerciseAttemptCount}
+            attemptResult={exerciseAttemptResult}
+            isEvaluating={isEvaluatingAttempt}
+            onPrevExercise={() => startExercise((currentExerciseIndex ?? 0) - 1)}
+            onNextExercise={() => startExercise((currentExerciseIndex ?? 0) + 1)}
+            onExitExercise={exitTraining}
           />
         )}
         <div className='chips-row' aria-label='Opponent'>
@@ -717,7 +971,7 @@ export default function App() {
 
       {pendingPromotion && (
         <PromotionDialog
-          color={game.turn}
+          color={isTrainingActive ? activeTurn : game.turn}
           onSelect={handlePromotionSelect}
           onCancel={() => setPendingPromotion(null)}
         />
@@ -745,6 +999,8 @@ export default function App() {
           whiteName={nameFor('w')}
           blackName={nameFor('b')}
           isBotGame={botLevel !== null}
+          exerciseCount={exercises.length}
+          onStartTraining={exercises.length > 0 ? () => startExercise(0) : undefined}
           onReview={() => {
             setReportOpen(false);
             setShowResultModal(false);

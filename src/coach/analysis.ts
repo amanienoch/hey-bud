@@ -23,7 +23,7 @@ export type GameReport = {
   opening: string | null;
 };
 
-type AnalyzeResponse = {
+export type AnalyzeResponse = {
   fen: string;
   best: { from: string; to: string } | null;
   moves: Array<{ from: string; to: string; san: string; score: number }>;
@@ -39,7 +39,7 @@ const ANALYZE_PLY_MS = 1500;
 
 let worker: Worker | null = null;
 
-function getWorker(): Worker | null {
+export function getWorker(): Worker | null {
   try {
     if (!worker) {
       worker = new Worker(new URL('../engine/chessEngine.worker.ts', import.meta.url), {
@@ -52,7 +52,7 @@ function getWorker(): Worker | null {
   }
 }
 
-function requestAnalysis(
+export function requestAnalysis(
   engine: Worker,
   fen: string,
   maxTimeMs: number,

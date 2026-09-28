@@ -51,7 +51,7 @@ export function accuracyFromMoves(moves: Array<{ bestCp: number; playedCp: numbe
   return Math.round(mean * 10) / 10;
 }
 
-export function gradeCounts(grades: Grade[]): Record<Grade, number> {
+export function gradeCounts(grades: readonly Grade[]): Record<Grade, number> {
   const counts = {
     brilliant: 0,
     best: 0,
