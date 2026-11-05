@@ -1,0 +1,233 @@
+import { describe, it, expect } from 'vitest';
+import { Chess } from 'chess.js';
+import {
+  TranspositionTable,
+  TT_EXACT,
+  TT_LOWER,
+  TT_UPPER,
+  normalizeForStore,
+  denormalizeForRetrieve,
+  negamax,
+  createContext,
+  evaluate,
+  quiesce,
+  MATE_SCORE,
+} from './search';
+
+describe('TranspositionTable', () => {
+  it('stores and retrieves entries by full FEN key', () => {
+    const tt = new TranspositionTable();
+    const game = new Chess();
+    const key = TranspositionTable.keyFor(game);
+    tt.set({ key, depth: 2, score: 42, flag: TT_EXACT, bestFrom: 'e2', bestTo: 'e4' });
+    expect(tt.get(key)?.score).toBe(42);
+  });
+
+  it('keeps the deeper entry on replacement and evicts oldest when full', () => {
+    const tt = new TranspositionTable(2);
+    tt.set({ key: 'a', depth: 3, score: 1, flag: TT_EXACT, bestFrom: 'a', bestTo: 'b' });
+    tt.set({ key: 'b', depth: 1, score: 2, flag: TT_EXACT, bestFrom: 'c', bestTo: 'd' });
+    tt.set({ key: 'a', depth: 1, score: 99, flag: TT_EXACT, bestFrom: 'a', bestTo: 'b' });
+    expect(tt.get('a')?.score).toBe(1);
+    tt.set({ key: 'c', depth: 1, score: 3, flag: TT_EXACT, bestFrom: 'e', bestTo: 'f' });
+    expect(tt.size).toBe(2);
+    expect(tt.get('a')).toBeUndefined();
+  });
+
+  it('distinguishes castling, en-passant and side-to-move state', () => {
+    const a = new Chess('r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1');
+    const b = new Chess('r3k2r/8/8/8/8/8/8/R3K2R w - - 0 1');
+    expect(TranspositionTable.keyFor(a)).not.toBe(TranspositionTable.keyFor(b));
+    const c = new Chess();
+    const d = new Chess('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1');
+    expect(TranspositionTable.keyFor(c)).not.toBe(TranspositionTable.keyFor(d));
+    const e = new Chess('rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 1');
+    const f = new Chess('rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1');
+    expect(TranspositionTable.keyFor(e)).not.toBe(TranspositionTable.keyFor(f));
+  });
+
+  it('keeps identical positions with different repetition histories in separate entries', () => {
+    const repeated = new Chess();
+    for (const san of ['Nf3', 'Nf6', 'Ng1', 'Ng8', 'Nf3', 'Nf6', 'Ng1', 'Ng8']) {
+      repeated.move(san);
+    }
+    const fresh = new Chess(repeated.fen());
+    expect(repeated.fen()).toBe(fresh.fen());
+    expect(repeated.isThreefoldRepetition()).toBe(true);
+    expect(fresh.isThreefoldRepetition()).toBe(false);
+    const repeatedKey = TranspositionTable.keyFor(repeated);
+    const freshKey = TranspositionTable.keyFor(fresh);
+    expect(repeatedKey).not.toBe(freshKey);
+
+    const tt = new TranspositionTable();
+    tt.set({ key: freshKey, depth: 5, score: 1234, flag: TT_EXACT, bestFrom: 'e2', bestTo: 'e4' });
+    expect(negamax(repeated, 2, -Infinity, Infinity, 0, createContext({ tt }))).toBe(0);
+    expect(negamax(fresh, 2, -Infinity, Infinity, 0, createContext({ tt }))).toBe(1234);
+  });
+
+  it('normalizes mate scores across plies without touching quiet scores', () => {
+    const stored = normalizeForStore(99000 - 30, 3);
+    expect(denormalizeForRetrieve(stored, 3)).toBe(99000 - 30);
+    expect(denormalizeForRetrieve(stored, 5)).toBe(99000 - 30 - 20);
+    const storedLoss = normalizeForStore(-99000 + 30, 3);
+    expect(denormalizeForRetrieve(storedLoss, 3)).toBe(-99000 + 30);
+    expect(normalizeForStore(120, 4)).toBe(120);
+    expect(denormalizeForRetrieve(120, 7)).toBe(120);
+  });
+});
+
+describe('bound handling', () => {
+  it('uses exact always, lower on beta-cutoff, upper on alpha-fail', () => {
+    const game = new Chess();
+    const key = TranspositionTable.keyFor(game);
+    const ttExact = new TranspositionTable();
+    ttExact.set({ key, depth: 5, score: 100, flag: TT_EXACT, bestFrom: 'e2', bestTo: 'e4' });
+    expect(negamax(game, 2, -50, 50, 0, createContext({ tt: ttExact }))).toBe(100);
+    const ttLower = new TranspositionTable();
+    ttLower.set({ key, depth: 5, score: 10, flag: TT_LOWER, bestFrom: 'e2', bestTo: 'e4' });
+    const noCut = negamax(new Chess(), 2, 0, 1000, 0, createContext({ tt: ttLower }));
+    expect(Number.isFinite(noCut)).toBe(true);
+    expect(noCut).not.toBe(10);
+    const ttUpper = new TranspositionTable();
+    ttUpper.set({ key, depth: 5, score: 900, flag: TT_UPPER, bestFrom: 'e2', bestTo: 'e4' });
+    const noCut2 = negamax(new Chess(), 2, -1000, 50, 0, createContext({ tt: ttUpper }));
+    expect(Number.isFinite(noCut2)).toBe(true);
+  });
+});
+
+
+describe('hash move validation', () => {
+  it('rejects illegal hash moves instead of crashing', async () => {
+    const { findHashMove } = await import('./search');
+    const moves = new Chess().moves({ verbose: true });
+    expect(findHashMove(moves, { from: 'e7', to: 'e5' })).toBeNull();
+    expect(findHashMove(moves, null)).toBeNull();
+    expect(findHashMove(moves, { from: 'e2', to: 'e4' })?.from).toBe('e2');
+  });
+
+  it('ranks captures MVV-LVA style and puts the hash move first', async () => {
+    const { moveOrderScoreMvvLva, moveOrderScoreLegacy, orderMoves } = await import('./search');
+    expect(moveOrderScoreMvvLva({ captured: 'q', piece: 'n' })).toBeGreaterThan(
+      moveOrderScoreMvvLva({ captured: 'p', piece: 'n' }),
+    );
+    expect(moveOrderScoreLegacy({ captured: 'q' })).toBeGreaterThan(moveOrderScoreLegacy({ captured: 'p' }));
+    const game = new Chess('r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 1');
+    const moves = game.moves({ verbose: true });
+    const ordered = orderMoves(moves, { from: 'f3', to: 'e5' }, 'mvv-lva');
+    expect(ordered[0].from).toBe('f3');
+    expect(ordered[0].to).toBe('e5');
+    expect(ordered.length).toBe(moves.length);
+  });
+});
+
+describe('search correctness', () => {
+  it('finds mate-in-1 under both configs', async () => {
+    const { analyzePosition, BASELINE_CONFIG, MODIFIED_CONFIG, MATE_THRESHOLD } = await import('./search');
+    // White to move, Qxf7# (Scholar's-mate pattern).
+    const mateIn1 = 'r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 0 1';
+    for (const config of [BASELINE_CONFIG, MODIFIED_CONFIG]) {
+      const res = analyzePosition(mateIn1, 400, config);
+      expect(res.best).not.toBeNull();
+      const probe = new Chess(mateIn1);
+      probe.move({ from: res.best!.from, to: res.best!.to });
+      expect(probe.isCheckmate()).toBe(true);
+      expect(res.moves[0].score).toBeGreaterThan(MATE_THRESHOLD);
+    }
+  }, 30000);
+
+  it('agrees on best move for quiet positions', async () => {
+    const { analyzePosition, BASELINE_CONFIG, MODIFIED_CONFIG } = await import('./search');
+    const positions = [
+      new Chess('r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 1').fen(),
+    ];
+    for (const fen of positions) {
+      const a = analyzePosition(fen, 400, BASELINE_CONFIG);
+      const b = analyzePosition(fen, 400, MODIFIED_CONFIG);
+      expect(a.best).toEqual(b.best);
+      expect(a.moves[0]?.score).toBe(b.moves[0]?.score);
+    }
+  }, 30000);
+
+  it('handles terminal positions and level-8 legality', async () => {
+    const { analyzePosition, playSearch, MODIFIED_CONFIG, BASELINE_CONFIG } = await import('./search');
+    expect(analyzePosition('7k/5Q2/6K1/8/8/8/8/8 b - - 0 1', 400, MODIFIED_CONFIG).best).toBeNull();
+    expect(analyzePosition('7k/5Q2/6K1/8/8/8/8/8 b - - 0 1', 400, BASELINE_CONFIG).best).toBeNull();
+    const res = playSearch(new Chess().fen(), 8, MODIFIED_CONFIG);
+    expect(res).not.toBeNull();
+    const legal = new Chess().moves({ verbose: true });
+    expect(legal.some((m) => m.from === res!.from && m.to === res!.to)).toBe(true);
+  });
+});
+
+describe('quiescence check handling', () => {
+  it('searches every quiet check evasion without using stand pat', () => {
+    const game = new Chess('k3r3/8/8/8/8/8/8/4K3 w - - 0 1');
+    const moves = game.moves({ verbose: true });
+    expect(game.isCheck()).toBe(true);
+    expect(moves.length).toBeGreaterThan(0);
+    expect(moves.every((move) => !move.captured)).toBe(true);
+
+    const context = createContext({ quiescenceDepth: 0 });
+    const result = quiesce(game, -Infinity, Infinity, 0, context, moves);
+    expect(context.stats.nodes).toBe(1 + moves.length);
+
+    let expected = -Infinity;
+    for (const move of moves) {
+      game.move(move);
+      const replies = game.moves({ verbose: true });
+      const score =
+        replies.length === 0
+          ? game.isCheck()
+            ? MATE_SCORE - 10
+            : 0
+          : game.isDraw()
+            ? 0
+            : -evaluate(game);
+      game.undo();
+      expected = Math.max(expected, score);
+    }
+    expect(result).toBe(expected);
+    expect(result).not.toBe(evaluate(game));
+  });
+
+  it('searches a capture that evades check', () => {
+    const game = new Chess('k7/8/8/8/4K3/8/5n2/5R2 w - - 0 1');
+    const moves = game.moves({ verbose: true });
+    expect(game.isCheck()).toBe(true);
+    expect(moves.some((move) => move.from === 'f1' && move.to === 'f2' && move.captured === 'n')).toBe(true);
+
+    const context = createContext({ quiescenceDepth: 0 });
+    quiesce(game, -Infinity, Infinity, 0, context, moves);
+    expect(context.stats.nodes).toBe(1 + moves.length);
+  });
+
+  it('returns a mate score for checkmate at the quiescence frontier', () => {
+    const game = new Chess('7k/6Q1/5K2/8/8/8/8/8 b - - 0 1');
+    const context = createContext({ quiescenceDepth: 0 });
+    expect(game.isCheckmate()).toBe(true);
+    expect(quiesce(game, -Infinity, Infinity, 0, context)).toBe(-MATE_SCORE);
+    expect(context.stats.nodes).toBe(1);
+  });
+
+  it('searches captures and quiet promotions outside check', () => {
+    const capture = new Chess('7k/8/8/4q3/8/8/8/4R2K w - - 0 1');
+    const captureContext = createContext({ quiescenceDepth: 1 });
+    expect(quiesce(capture, -Infinity, Infinity, 1, captureContext)).toBeGreaterThan(evaluate(capture));
+    expect(captureContext.stats.nodes).toBeGreaterThan(1);
+
+    const promotion = new Chess('7k/P7/8/8/8/8/8/7K w - - 0 1');
+    const promotionContext = createContext({ quiescenceDepth: 1 });
+    expect(quiesce(promotion, -Infinity, Infinity, 1, promotionContext)).toBeGreaterThan(evaluate(promotion));
+    expect(promotionContext.stats.nodes).toBeGreaterThan(1);
+  });
+});
+
+describe('Maximus protection', () => {
+  it('level 8 stays depth 3, zero noise, zero blunder, 1800ms', async () => {
+    const { LEVELS, THINK_BUDGET_MS, QUIESCENCE_DEPTH } = await import('./search');
+    expect(LEVELS.length).toBe(8);
+    expect(LEVELS[7]).toEqual([3, 0, 0]);
+    expect(THINK_BUDGET_MS).toBe(1800);
+    expect(QUIESCENCE_DEPTH).toBe(1);
+  });
+});

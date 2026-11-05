@@ -863,6 +863,52 @@ button {
   animation: pulse 1s infinite alternate;
 }
 
+/* Free Board Exploration */
+.exploration-badge {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  background: #f7c631;
+  color: #262522;
+  padding: 2px 6px;
+  border-radius: 5px;
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
+.exploration-variation {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  background: #21201f;
+  border: 1px solid #3c3a37;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 13px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.exploration-move {
+  background: #2c2a27;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-weight: 600;
+  color: #e8e6e3;
+  white-space: nowrap;
+}
+
+.exploration-move-no {
+  color: #8a837c;
+  font-weight: 700;
+  margin-right: 4px;
+}
+
+.chip-wide {
+  flex: 1;
+  justify-content: center;
+}
+
 @keyframes pulse {
   from { opacity: 0.3; transform: scale(0.8); }
   to { opacity: 1; transform: scale(1.2); }

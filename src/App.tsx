@@ -23,6 +23,17 @@ import {
 } from './coach/exercises';
 import { THEMES, loadSettings, saveSettings, type Settings } from './settings';
 import { playSound } from './sounds';
+import { ExplorationPanel } from './components/ExplorationPanel';
+import {
+  applyExplorationMove,
+  createExploration,
+  isPromotionMove,
+  movesForSquare,
+  resetExploration,
+  takebackExploration,
+  turnOf,
+  type ExplorationState,
+} from './exploration';
 
 const FILES = 'abcdefgh';
 const HISTORY_KEY = 'chess.history.v1';
@@ -108,6 +119,11 @@ export default function App() {
   const [exerciseLastMove, setExerciseLastMove] = useState<{ from: Square; to: Square } | null>(null);
   const [awaitingExerciseReset, setAwaitingExerciseReset] = useState<boolean>(false);
 
+  // Free Board Exploration: disposable sandbox branched from a review position.
+  // Holds its own FEN + variation; the live game, PGN, history and report are
+  // never touched while it is active.
+  const [exploration, setExploration] = useState<ExplorationState | null>(null);
+
   const cancelAnalysisRef = useRef({ value: false });
   const analyzedPgnRef = useRef<string | null>(null);
   // Timer that snaps the board back to the exercise position after a wrong try.
@@ -152,7 +168,7 @@ export default function App() {
       .catch(() => setAnalysisProgress(null));
   }, [game.result, game.getPgn, game.positions, game.sanHistory]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Reset coach state whenever a fresh game starts.
+  // Reset coach + exploration state whenever a fresh game starts.
   useEffect(() => {
     if (!game.result && game.plyCount === 0) {
       cancelAnalysisRef.current.value = true;
@@ -169,6 +185,9 @@ export default function App() {
       setExerciseLastMove(null);
       setIsEvaluatingAttempt(false);
       setAwaitingExerciseReset(false);
+      setExploration(null);
+      setSelected(null);
+      setPendingPromotion(null);
     }
   }, [game.result, game.plyCount]);
 
@@ -187,7 +206,14 @@ export default function App() {
 
   const botLevel = typeof opponent === 'number' ? opponent : null;
   const botName = botLevel !== null ? BOTS[botLevel - 1].name : null;
-  const botThinking = botLevel !== null && game.turn === 'b' && !game.result && !game.isReviewing;
+  // Active interactive exercise (declared early: bot/review logic below depends on it)
+  const currentExercise =
+    currentExerciseIndex !== null && exercises[currentExerciseIndex]
+      ? exercises[currentExerciseIndex]
+      : null;
+  const isTrainingActive = currentExercise !== null;
+  const isExploring = exploration !== null;
+  const botThinking = botLevel !== null && game.turn === 'b' && !game.result && !game.isReviewing && !isExploring;
 
   useEffect(() => saveSettings(settings), [settings]);
 
@@ -254,29 +280,48 @@ export default function App() {
   const bottomName = nameFor(bottomColor);
 
   const viewedPlyAnalysis =
-    report && game.isReviewing && game.effectivePly >= 1
+    report && game.isReviewing && !isExploring && game.effectivePly >= 1
       ? report.plies[game.effectivePly - 1] ?? null
       : null;
 
-  // Active interactive exercise
-  const currentExercise =
-    currentExerciseIndex !== null && exercises[currentExerciseIndex]
-      ? exercises[currentExerciseIndex]
-      : null;
-  const isTrainingActive = currentExercise !== null;
+  // (currentExercise / isTrainingActive / isExploring are declared above,
+  // next to botLevel, because earlier effects depend on them.)
+  // Entering training discards the sandbox — its branch anchor would go stale.
+  useEffect(() => {
+    if (isTrainingActive) setExploration(null);
+  }, [isTrainingActive]);
 
-  // Effective board FEN and turn (switches to the exercise position during training)
-  const displayFen = isTrainingActive && exerciseFen ? exerciseFen : game.viewFen;
+  // Leaving review (new move played live) also discards the sandbox.
+  useEffect(() => {
+    if (!game.isReviewing) setExploration(null);
+  }, [game.isReviewing]);
+
+  // Effective board FEN and turn (exercise position wins, then exploration sandbox, then review/live)
+  const displayFen =
+    isTrainingActive && exerciseFen
+      ? exerciseFen
+      : isExploring && exploration
+        ? exploration.fen
+        : game.viewFen;
 
   // Side to move on the displayed board.
   const activeTurn: Color = useMemo(() => {
-    if (!isTrainingActive || !exerciseFen) return game.turn;
-    try {
-      return new Chess(exerciseFen).turn();
-    } catch {
-      return game.turn;
+    if (isTrainingActive && exerciseFen) {
+      try {
+        return new Chess(exerciseFen).turn();
+      } catch {
+        return game.turn;
+      }
     }
-  }, [isTrainingActive, exerciseFen, game.turn]);
+    if (isExploring && exploration) {
+      try {
+        return turnOf(exploration.fen);
+      } catch {
+        return game.turn;
+      }
+    }
+    return game.turn;
+  }, [isTrainingActive, exerciseFen, isExploring, exploration, game.turn]);
 
   // The board is interactive on the human's turn, or in training mode while the
   // current exercise still accepts an attempt (not evaluating / not snapping back).
@@ -288,7 +333,9 @@ export default function App() {
       !exerciseSolved &&
       !pendingPromotion &&
       exerciseAttemptCount < MAX_ATTEMPTS
-    : !game.isReviewing &&
+    : isExploring
+      ? !pendingPromotion
+      : !game.isReviewing &&
       !game.result &&
       !pendingPromotion &&
       !(botLevel !== null && game.turn === 'b');
@@ -332,17 +379,21 @@ export default function App() {
       } catch {
         // invalid fen
       }
+    } else if (isExploring && exploration) {
+      for (const m of movesForSquare(exploration.fen, selected)) {
+        map.set(m.to, Boolean(m.captured));
+      }
     } else {
       for (const move of game.movesFor(selected)) {
         map.set(move.to, Boolean(move.captured));
       }
     }
     return map;
-  }, [selected, interactive, settings.showLegalMoves, isTrainingActive, exerciseFen, game.movesFor, game.fen]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selected, interactive, settings.showLegalMoves, isTrainingActive, exerciseFen, isExploring, exploration, game.movesFor, game.fen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const squareStyles = useMemo(() => {
     const styles: Record<string, React.CSSProperties> = {};
-    const lastM = isTrainingActive ? exerciseLastMove : game.viewMove;
+    const lastM = isTrainingActive ? exerciseLastMove : isExploring ? exploration?.lastMove : game.viewMove;
     if (lastM) {
       styles[lastM.from] = LAST_MOVE_STYLE;
       styles[lastM.to] = LAST_MOVE_STYLE;
@@ -355,10 +406,11 @@ export default function App() {
     }
     if (checkSquare) styles[checkSquare] = CHECK_STYLE;
     return styles;
-  }, [isTrainingActive, exerciseLastMove, game.viewMove, selected, legalTargets, checkSquare]);
+  }, [isTrainingActive, exerciseLastMove, isExploring, exploration, game.viewMove, selected, legalTargets, checkSquare]);
 
   const coachArrows = useMemo(() => {
-    // In training the board never leaks the answer before the exercise is over.
+    // Exploration is a move sandbox, not a coached review — never draw arrows.
+    if (isExploring) return [];
     if (isTrainingActive && currentExercise) {
       if (exerciseSolved && currentExercise.bestFrom && currentExercise.bestTo) {
         return [
@@ -380,7 +432,7 @@ export default function App() {
         color: 'rgba(38, 194, 163, 0.85)',
       },
     ];
-  }, [isTrainingActive, currentExercise, exerciseSolved, viewedPlyAnalysis]);
+  }, [isExploring, isTrainingActive, currentExercise, exerciseSolved, viewedPlyAnalysis]);
 
   // Sounds
   useEffect(() => {
@@ -443,10 +495,12 @@ export default function App() {
     });
   }, [report, game.result, game.getPgn]);
 
-  // Keyboard navigation (disabled while an exercise owns the board).
+  // Keyboard navigation (disabled while training owns the board, and while
+  // exploring — arrows there would yank the branch anchor out from under the
+  // sandbox; the panel's Reset/Exit buttons own navigation instead).
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (isTrainingActive) return;
+      if (isTrainingActive || isExploring) return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         game.step(-1);
@@ -463,7 +517,7 @@ export default function App() {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [game.step, game.goToPly, game.goToLive, isTrainingActive]);
+  }, [game.step, game.goToPly, game.goToLive, isTrainingActive, isExploring]);
 
   function resetExerciseAttemptState() {
     setExerciseAttemptCount(0);
@@ -496,6 +550,37 @@ export default function App() {
     setCurrentExerciseIndex(null);
     setExerciseFen(null);
     setExerciseLastMove(null);
+  }
+
+  /** Branches a disposable sandbox from the currently reviewed position. */
+  function enterExploration() {
+    if (isTrainingActive || isExploring) return;
+    if (!game.isReviewing) return;
+    setSelected(null);
+    setPendingPromotion(null);
+    setShowResultModal(false);
+    setReportOpen(false);
+    setExploration(createExploration(game.viewFen, game.effectivePly));
+  }
+
+  /** Returns to the exact branching position and clears the variation. */
+  function resetExplorationState() {
+    setExploration((prev) => {
+      if (!prev) return prev;
+      setSelected(null);
+      setPendingPromotion(null);
+      return resetExploration(prev);
+    });
+  }
+
+  /** Exits the sandbox; the original review ply/selection/analysis is intact. */
+  function exitExploration() {
+    setExploration((prev) => {
+      if (prev) game.goToPly(prev.startPly);
+      return null;
+    });
+    setSelected(null);
+    setPendingPromotion(null);
   }
 
   /**
@@ -559,6 +644,28 @@ export default function App() {
     }
   }
 
+  /** Applies one sandbox move (with sound); illegal moves leave state untouched. */
+  function applySandboxMove(from: Square, to: Square, promotion?: PieceSymbol) {
+    const before = exploration;
+    if (!before) return;
+    const prevFen = before.fen;
+    const next = applyExplorationMove(before, from, to, promotion);
+    if (next === before) return; // illegal — piece snaps back
+    setExploration(next);
+    setSelected(null);
+    try {
+      const probe = new Chess(next.fen);
+      if (probe.isCheckmate() || probe.isDraw()) playSound('gameend', settings.muted);
+      else if (probe.isCheck()) playSound('check', settings.muted);
+      else {
+        const moved = new Chess(prevFen).move({ from, to, promotion });
+        playSound(moved.captured ? 'capture' : 'move', settings.muted);
+      }
+    } catch {
+      // sound is best-effort
+    }
+  }
+
   function tryMove(from: Square, to: Square): boolean {
     if (isTrainingActive) {
       if (!exerciseFen) return false;
@@ -573,6 +680,18 @@ export default function App() {
       }
       void evaluateExerciseMove(from, to);
       setSelected(null);
+      return true;
+    }
+
+    if (isExploring && exploration) {
+      if (isPromotionMove(exploration.fen, from, to)) {
+        setPendingPromotion({ from, to });
+        return false;
+      }
+      const before = exploration;
+      const next = applyExplorationMove(before, from, to);
+      if (next === before) return false; // illegal — piece snaps back
+      applySandboxMove(from, to);
       return true;
     }
 
@@ -594,6 +713,20 @@ export default function App() {
   }) {
     const sq = square as Square;
     if (!interactive) return;
+    // Exploration: either side may be played, so accept any piece selection.
+    if (isExploring) {
+      if (selected && legalTargets.has(sq)) {
+        tryMove(selected, sq);
+        setSelected(null);
+        return;
+      }
+      if (!piece) {
+        setSelected(null);
+        return;
+      }
+      setSelected(sq === selected ? null : sq);
+      return;
+    }
     if (selected && legalTargets.has(sq)) {
       tryMove(selected, sq);
       setSelected(null);
@@ -617,7 +750,8 @@ export default function App() {
     targetSquare: string | null;
   }) {
     if (!interactive || !targetSquare) return false;
-    if (piece.pieceType[0] !== activeTurn) return false;
+    // Exploration: both colors are draggable — the sandbox owns the turn.
+    if (!isExploring && piece.pieceType[0] !== activeTurn) return false;
     return tryMove(sourceSquare as Square, targetSquare as Square);
   }
 
@@ -625,6 +759,8 @@ export default function App() {
     if (pendingPromotion) {
       if (isTrainingActive) {
         void evaluateExerciseMove(pendingPromotion.from, pendingPromotion.to, piece);
+      } else if (isExploring) {
+        applySandboxMove(pendingPromotion.from, pendingPromotion.to, piece);
       } else {
         game.attemptMove(pendingPromotion.from, pendingPromotion.to, piece);
         setSelected(null);
@@ -634,6 +770,13 @@ export default function App() {
   }
 
   function handleUndo() {
+    // In exploration, take back one sandbox move (original game untouched).
+    if (isExploring) {
+      setExploration((prev) => (prev ? takebackExploration(prev) : prev));
+      setSelected(null);
+      setPendingPromotion(null);
+      return;
+    }
     // Vs a bot, undo both the bot's reply and your own move.
     if (botLevel !== null && game.plyCount >= 2) {
       game.undo();
@@ -727,9 +870,23 @@ export default function App() {
           ? 'Practice — checking your move…'
           : `Practice ${(currentExerciseIndex ?? 0) + 1} of ${exercises.length} — what would you play?`;
 
+  const explorationStatus = exploration
+    ? `Exploring — ${turnOf(exploration.fen) === 'w' ? 'White' : 'Black'} to move${
+        exploration.terminal === 'checkmate'
+          ? ' — checkmate'
+          : exploration.terminal === 'stalemate'
+            ? ' — stalemate'
+            : exploration.terminal === 'draw'
+              ? ' — drawn position'
+              : ''
+      }`
+    : null;
+
   const status = isTrainingActive
     ? trainingStatus
-    : game.isReviewing
+    : isExploring && explorationStatus
+      ? explorationStatus
+      : game.isReviewing
       ? `Reviewing move ${game.effectivePly} of ${game.plyCount}`
       : game.result
         ? game.result.winner === null
@@ -805,7 +962,7 @@ export default function App() {
               darkSquareStyle: { backgroundColor: theme.dark },
               lightSquareStyle: { backgroundColor: theme.light },
               canDragPiece: ({ piece }) =>
-                interactive && piece.pieceType[0] === activeTurn,
+                interactive && (isExploring ? true : piece.pieceType[0] === activeTurn),
               onPieceDrop: handlePieceDrop,
               onSquareClick: handleSquareClick,
             }}
@@ -834,12 +991,12 @@ export default function App() {
               Analyzing {analysisProgress.done}/{analysisProgress.total}
             </span>
           )}
-          {game.isReviewing && (
+          {game.isReviewing && !isExploring && (
             <button className='review-chip' onClick={game.goToLive}>
               Live
             </button>
           )}
-          {game.result && report && (
+          {game.result && report && !isExploring && (
             <button
               className='review-chip coach-chip'
               onClick={() => setReportOpen(true)}
@@ -848,7 +1005,7 @@ export default function App() {
               🎓
             </button>
           )}
-          {game.result && report && exercises.length > 0 && !isTrainingActive && (
+          {game.result && report && exercises.length > 0 && !isTrainingActive && !isExploring && (
             <button
               className='review-chip training-chip'
               onClick={() => startExercise(0)}
@@ -878,7 +1035,7 @@ export default function App() {
           onGoToPly={game.goToPly}
           plies={isTrainingActive ? undefined : report?.plies}
         />
-        {((game.isReviewing && report) || isTrainingActive) && (
+        {((game.isReviewing && report) || isTrainingActive) && !isExploring && (
           <CoachPanel
             effectivePly={game.effectivePly}
             plyAnalysis={viewedPlyAnalysis}
@@ -893,6 +1050,21 @@ export default function App() {
             onNextExercise={() => startExercise((currentExerciseIndex ?? 0) + 1)}
             onExitExercise={exitTraining}
           />
+        )}
+        {isExploring && exploration && (
+          <ExplorationPanel
+            exploration={exploration}
+            onReset={resetExplorationState}
+            onExit={exitExploration}
+          />
+        )}
+        {game.isReviewing && !isTrainingActive && !isExploring && (
+          <div className='chips-row' aria-label='Explore position'>
+            <span className='chips-label'>Review</span>
+            <button className='chip chip-wide' onClick={enterExploration} title='Experiment with this position without changing the game'>
+              🧪 Explore this position
+            </button>
+          </div>
         )}
         <div className='chips-row' aria-label='Opponent'>
           <span className='chips-label'>Opponent</span>
@@ -939,14 +1111,15 @@ export default function App() {
           <button
             className='btn btn-secondary'
             onClick={handleUndo}
-            disabled={game.plyCount === 0}
+            disabled={isExploring ? (exploration?.variation.length ?? 0) === 0 : game.plyCount === 0}
+            title={isExploring ? 'Take back one experimental move' : 'Take back'}
           >
-            Undo
+            {isExploring ? 'Takeback' : 'Undo'}
           </button>
           <button
             className='btn btn-secondary'
             onClick={() => setConfirmState({ kind: 'resign' })}
-            disabled={Boolean(game.result)}
+            disabled={Boolean(game.result) || isExploring}
           >
             Resign
           </button>
@@ -954,7 +1127,7 @@ export default function App() {
             <button
               className='btn btn-secondary btn-wide'
               onClick={() => setConfirmState({ kind: 'draw' })}
-              disabled={Boolean(game.result)}
+              disabled={Boolean(game.result) || isExploring}
             >
               Offer Draw
             </button>
