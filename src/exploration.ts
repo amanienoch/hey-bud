@@ -1,4 +1,5 @@
 import { Chess, type PieceSymbol, type Square } from 'chess.js';
+import type { UciMove } from './game/core';
 
 /**
  * Free Board Exploration — pure, UI-free state machine.
@@ -16,8 +17,10 @@ export type ExplorationState = {
   startPly: number;
   /** Current exploratory FEN. */
   fen: string;
-  /** SAN list of the experimental variation from `startFen`. */
+  /** SAN list of the experimental variation from `startFen` (display). */
   variation: string[];
+  /** UCI list of the experimental variation (engine-facing, parallel to `variation`). */
+  variationUci: UciMove[];
   /** Last exploratory move for board highlighting. */
   lastMove: { from: Square; to: Square } | null;
   /** Terminal status of the exploratory position, if any. */
@@ -27,7 +30,15 @@ export type ExplorationState = {
 export function createExploration(startFen: string, startPly: number): ExplorationState {
   // Validate early so callers never hold an unusable sandbox.
   const fen = new Chess(startFen).fen();
-  return { startFen: fen, startPly, fen, variation: [], lastMove: null, terminal: terminalOf(fen) };
+  return {
+    startFen: fen,
+    startPly,
+    fen,
+    variation: [],
+    variationUci: [],
+    lastMove: null,
+    terminal: terminalOf(fen),
+  };
 }
 
 export function turnOf(fen: string): 'w' | 'b' {
@@ -94,6 +105,10 @@ export function applyExplorationMove(
       ...prev,
       fen: board.fen(),
       variation: [...prev.variation, move.san],
+      variationUci: [
+        ...prev.variationUci,
+        { from: move.from, to: move.to, ...(move.promotion ? { promotion: move.promotion } : {}) },
+      ],
       lastMove: { from: move.from, to: move.to },
       terminal: terminalOf(board.fen()),
     };
@@ -108,6 +123,7 @@ export function resetExploration(prev: ExplorationState): ExplorationState {
     ...prev,
     fen: prev.startFen,
     variation: [],
+    variationUci: [],
     lastMove: null,
     terminal: terminalOf(prev.startFen),
   };
@@ -117,6 +133,7 @@ export function resetExploration(prev: ExplorationState): ExplorationState {
 export function takebackExploration(prev: ExplorationState): ExplorationState {
   if (prev.variation.length === 0) return prev;
   const variation = prev.variation.slice(0, -1);
+  const variationUci = prev.variationUci.slice(0, -1);
   const board = new Chess(prev.startFen);
   for (const san of variation) board.move(san);
   const history = board.history({ verbose: true });
@@ -125,7 +142,21 @@ export function takebackExploration(prev: ExplorationState): ExplorationState {
     ...prev,
     fen: board.fen(),
     variation,
+    variationUci,
     lastMove: last ? { from: last.from, to: last.to } : null,
     terminal: terminalOf(board.fen()),
   };
+}
+
+/**
+ * Engine-facing position history for the sandbox: the branch FEN is the base
+ * and `variationUci` is the played line. Replaying it reproduces `fen` plus
+ * the in-sandbox repetition history. This is what a future Coach/exploration
+ * analysis request would send.
+ */
+export function explorationPositionInput(prev: ExplorationState): {
+  baseFen: string;
+  moves: UciMove[];
+} {
+  return { baseFen: prev.startFen, moves: prev.variationUci };
 }

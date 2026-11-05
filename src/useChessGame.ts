@@ -1,5 +1,11 @@
 import { Chess, type Color, type Move, type PieceSymbol, type Square } from 'chess.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  clockSnapshot,
+  positionHistory,
+  type ClockSnapshot,
+  type PositionInput,
+} from './game/core';
 
 export type GameResult = {
   winner: Color | null;
@@ -91,15 +97,44 @@ export function useChessGame() {
 
   const movesVerbose = useMemo(() => game.history({ verbose: true }), [fen]); // eslint-disable-line react-hooks/exhaustive-deps
   const sanHistory = useMemo(() => movesVerbose.map((m) => m.san), [movesVerbose]);
+
+  /**
+   * Reconstructable position history for the CURRENT live position. This is the
+   * future engine protocol input: `baseFen` is the authoritative start
+   * position (start FEN, or a loaded PGN's SetUp/FEN header) and `moves` are
+   * UCI from/to/promotion — never SAN. Replaying them reproduces the live FEN
+   * plus its full repetition history, which a bare FEN cannot carry.
+   */
+  const history: PositionInput = useMemo(
+    () => positionHistory(gameRef.current),
+    [fen], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+
+  /**
+   * Dispatch-ready clock read for a future engine adapter. `timed:false` with
+   * nulls for unlimited games so callers never special-case the clock. The
+   * algorithm and persistence are unchanged — this only exposes the values.
+   */
+  const clock: ClockSnapshot = useMemo(
+    () => clockSnapshot(clocks, startMinutes),
+    [clocks, startMinutes],
+  );
+
+  /**
+   * FEN after each ply, indexed [0..plyCount]. Built from each move's own
+   * `before`/`after` FENs so it is correct for ANY base position — including a
+   * PGN loaded from a SetUp/FEN header — not just the standard start. (The old
+   * implementation replayed from `new Chess()`, which silently produced wrong
+   * positions for PGNs that began from a custom FEN.)
+   */
   const positions = useMemo(() => {
-    const replay = new Chess();
-    const list = [replay.fen()];
-    for (const move of movesVerbose) {
-      replay.move({ from: move.from, to: move.to, promotion: move.promotion });
-      list.push(replay.fen());
-    }
+    const list = movesVerbose.length > 0 ? [movesVerbose[0].before] : [new Chess().fen()];
+    for (const move of movesVerbose) list.push(move.after);
     return list;
   }, [movesVerbose]);
+
+  /** Mover color per ply: 'w' on even plies, 'b' on odd. Drives color-aware undo. */
+  const moveColors = useMemo(() => movesVerbose.map((m) => m.color), [movesVerbose]);
 
   const effectivePly = viewPly ?? plyCount;
   const isReviewing = viewPly !== null;
@@ -216,6 +251,27 @@ export function useChessGame() {
 
   const getPgn = useCallback(() => gameRef.current.pgn(), []);
 
+  /**
+   * Position history truncated at `ply` — for review/exploration, where the
+   * engine must see the line up to (not past) the viewed ply. `ply` is clamped
+   * to [0, plyCount]. The base FEN is always the game's true base.
+   */
+  const positionHistoryForPly = useCallback(
+    (ply: number): PositionInput => {
+      const hist = gameRef.current.history({ verbose: true });
+      const baseFen = hist.length > 0 ? hist[0].before : gameRef.current.fen();
+      const clamped = Math.max(0, Math.min(ply, hist.length));
+      const moves = hist.slice(0, clamped).map((m) => ({
+        from: m.from,
+        to: m.to,
+        ...(m.promotion ? { promotion: m.promotion } : {}),
+      }));
+      return { baseFen, moves };
+    },
+    [],
+  );
+
+
   const captured = useMemo(() => {
     const byWhite: PieceSymbol[] = [];
     const byBlack: PieceSymbol[] = [];
@@ -246,6 +302,10 @@ export function useChessGame() {
     materialDiff,
     sanHistory,
     positions,
+    history,
+    clock,
+    moveColors,
+    positionHistoryForPly,
     effectivePly,
     isReviewing,
     viewFen,

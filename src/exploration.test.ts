@@ -8,6 +8,7 @@ import {
   movesForSquare,
   isPromotionMove,
   turnOf,
+  explorationPositionInput,
 } from './exploration';
 
 function gameAfter(...sans: string[]): Chess {
@@ -145,5 +146,35 @@ describe('exploration state machine', () => {
     expect(original.history()).toEqual(historyBefore);
     expect(sandbox.startFen).toBe(startFen);
     expect(sandbox.startPly).toBe(4);
+  });
+
+  it('tracks a UCI variation in parallel with SAN for the engine', () => {
+    let s = createExploration(gameAfter('e4', 'e5').fen(), 2);
+    s = applyExplorationMove(s, 'g1', 'f3'); // Nf3
+    s = applyExplorationMove(s, 'b8', 'c6'); // Nc6
+    expect(s.variation).toEqual(['Nf3', 'Nc6']);
+    expect(s.variationUci).toEqual([
+      { from: 'g1', to: 'f3' },
+      { from: 'b8', to: 'c6' },
+    ]);
+
+    // Reconstructable: base FEN + UCI variation reproduces the sandbox FEN.
+    const input = explorationPositionInput(s);
+    expect(input.baseFen).toBe(s.startFen);
+    const replay = new Chess(input.baseFen);
+    for (const m of input.moves) replay.move({ from: m.from, to: m.to, promotion: m.promotion });
+    expect(replay.fen()).toBe(s.fen);
+
+    // Takeback keeps the two lists in lock-step.
+    s = takebackExploration(s);
+    expect(s.variation).toEqual(['Nf3']);
+    expect(s.variationUci).toEqual([{ from: 'g1', to: 'f3' }]);
+  });
+
+  it('records promotion in UCI form inside the variation', () => {
+    const promo = new Chess('8/2P5/8/8/8/1k6/8/4K3 w - - 0 1');
+    const s = applyExplorationMove(createExploration(promo.fen(), 0), 'c7', 'c8', 'q');
+    expect(s.variation).toEqual(['c8=Q']);
+    expect(s.variationUci).toEqual([{ from: 'c7', to: 'c8', promotion: 'q' }]);
   });
 });

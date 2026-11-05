@@ -452,11 +452,15 @@ function finalizeStats(stats: SearchStats, startedAt: number, depthReached: numb
 }
 
 export function analyzePosition(
-  fen: string,
+  input: string | Chess,
   maxTimeMs: number,
   config: SearchConfig = MODIFIED_CONFIG,
 ): { fen: string; best: { from: string; to: string } | null; moves: ScoredMove[]; stats: PositionStats } {
-  const game = new Chess(fen);
+  // Accept either a bare FEN (older callers / benchmarks) or a live Chess
+  // instance. A Chess instance carries repetition history, so draw-aware
+  // search and the history-sensitive TT key actually work — a FEN cannot.
+  const game = typeof input === 'string' ? new Chess(input) : input;
+  const fen = game.fen();
   const startedAt = Date.now();
   const tt = config.useTT ? new TranspositionTable() : null;
   const stats: SearchStats = { nodes: 0 };
@@ -554,8 +558,14 @@ export type PlayResult = {
   depthReached: number;
 };
 
-export function playSearch(fen: string, level: number, config: SearchConfig = MODIFIED_CONFIG): PlayResult | null {
-  const game = new Chess(fen);
+export function playSearch(
+  input: string | Chess,
+  level: number,
+  config: SearchConfig = MODIFIED_CONFIG,
+): PlayResult | null {
+  // Accept a bare FEN or a live Chess instance (see analyzePosition) so the
+  // search sees real repetition history when the caller can supply it.
+  const game = typeof input === 'string' ? new Chess(input) : input;
   const [maxDepth, noise, blunder] = LEVELS[Math.max(0, Math.min(LEVELS.length - 1, level - 1))];
   const startedAt = Date.now();
   const tt = config.useTT ? new TranspositionTable() : null;

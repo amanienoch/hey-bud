@@ -3,6 +3,7 @@ import { Chess } from 'chess.js';
 import type { Color, PieceSymbol, Square } from 'chess.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { TIME_CONTROLS, useChessGame, type GameResult } from './useChessGame';
+import { opposite, undoPliesForTurn, type PositionInput } from './game/core';
 import { PlayerBar } from './components/PlayerBar';
 import { MoveList } from './components/MoveList';
 import { GameOverModal, PromotionDialog } from './components/Modals';
@@ -103,6 +104,16 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [savedGames, setSavedGames] = useState<SavedGame[]>(loadSavedGames);
   const [opponent, setOpponent] = useState<Opponent>('human');
+  /**
+   * The color the human controls when playing a bot. `engineColor` is always
+   * the opposite. Only meaningful while `opponent` is a bot level; in
+   * human-vs-human both colors are human. `playAsChoice` is the New Game
+   * selector ('w' | 'b' | 'random'); `humanColor` is the resolved color for
+   * the current game (kept stable for the whole game so names/undo don't
+   * flicker if the user re-opens the selector mid-think).
+   */
+  const [playAsChoice, setPlayAsChoice] = useState<'w' | 'b' | 'random'>('w');
+  const [humanColor, setHumanColor] = useState<Color>('w');
   const [report, setReport] = useState<GameReport | null>(null);
   const [analysisProgress, setAnalysisProgress] = useState<{ done: number; total: number } | null>(
     null,
@@ -192,17 +203,17 @@ export default function App() {
   }, [game.result, game.plyCount]);
 
   // Update exercises when a new report arrives.
-  // In bot games the engine always plays Black, so the human trains White's
-  // mistakes only; in two-player games every mistake is a candidate.
+  // In bot games the human trains their own color's mistakes only; in two-
+  // player games every mistake is a candidate.
   useEffect(() => {
     if (report && game.result) {
       const isBot = typeof opponent === 'number';
-      setExercises(selectExercises(report, game.positions, 'w', isBot));
+      setExercises(selectExercises(report, game.positions, isBot ? humanColor : 'w', isBot));
     } else {
       setExercises([]);
       setCurrentExerciseIndex(null);
     }
-  }, [report, game.result, game.positions, opponent]);
+  }, [report, game.result, game.positions, opponent, humanColor]);
 
   const botLevel = typeof opponent === 'number' ? opponent : null;
   const botName = botLevel !== null ? BOTS[botLevel - 1].name : null;
@@ -213,7 +224,21 @@ export default function App() {
       : null;
   const isTrainingActive = currentExercise !== null;
   const isExploring = exploration !== null;
-  const botThinking = botLevel !== null && game.turn === 'b' && !game.result && !game.isReviewing && !isExploring;
+  /**
+   * In a bot game the engine controls `engineColor` — always the opposite of
+   * `humanColor`. In human-vs-human there is no engine seat; `sideFor` below
+   * reports 'human' for both colors so every existing human-vs-human path is
+   * preserved.
+   */
+  const engineColor: Color | null = botLevel !== null ? opposite(humanColor) : null;
+  const sideFor = (color: Color): 'human' | 'engine' =>
+    botLevel !== null && color === engineColor ? 'engine' : 'human';
+  const botThinking =
+    botLevel !== null &&
+    game.turn === engineColor &&
+    !game.result &&
+    !game.isReviewing &&
+    !isExploring;
 
   useEffect(() => saveSettings(settings), [settings]);
 
@@ -223,7 +248,15 @@ export default function App() {
 
   // Bot engine worker lifecycle
   const workerRef = useRef<Worker | null>(null);
-  const pendingFenRef = useRef<string | null>(null);
+  /**
+   * Stale-response guards. `botRequestRef` is a monotonically increasing id;
+   * it is bumped every time a new request is dispatched AND whenever the
+   * position/game changes underneath a pending request (undo, new game, PGN
+   * load, color/opponent switch). A `bestmove` is applied only while it is
+   * still the live request — never because a FEN happens to match.
+   */
+  const botRequestRef = useRef(0);
+  const gameIdRef = useRef(0);
   useEffect(() => {
     const worker = new Worker(new URL('./engine/chessEngine.worker.ts', import.meta.url), {
       type: 'module',
@@ -235,18 +268,28 @@ export default function App() {
     };
   }, []);
 
-  // Bot plays black when enabled
+  // The engine moves for `engineColor` whenever it is that side's turn.
   const attemptMoveRef = useRef(game.attemptMove);
   attemptMoveRef.current = game.attemptMove;
   const liveFenRef = useRef(game.fen);
   liveFenRef.current = game.fen;
+  // Live reconstructable history (base FEN + UCI moves). Kept in a ref so the
+  // dispatch effect reads the CURRENT line, not a stale closure. Passing the
+  // real history — not a fresh new Chess(fen), which has empty history — is
+  // what actually delivers repetition context to the engine.
+  const historyRef = useRef(game.history);
+  historyRef.current = game.history;
   useEffect(() => {
-    if (botLevel === null || game.result || game.isReviewing) return;
-    if (game.turn !== 'b') return;
+    if (botLevel === null || engineColor === null || game.result || game.isReviewing) return;
+    if (game.turn !== engineColor) return;
     const worker = workerRef.current;
     if (!worker) return;
     const requestFen = game.fen;
-    pendingFenRef.current = requestFen;
+    const requestId = ++botRequestRef.current;
+    const gameId = gameIdRef.current;
+    // Reconstructable history so the engine sees repetition + full context
+    // (FEN alone cannot carry it). Read live from the game via the ref.
+    const historyInput: PositionInput = historyRef.current;
     const started = Date.now();
     const onMessage = (e: MessageEvent) => {
       const data = e.data as {
@@ -255,11 +298,15 @@ export default function App() {
         to: string;
         promotion?: string;
       };
-      if (data.fen !== requestFen || pendingFenRef.current !== requestFen) return;
-      pendingFenRef.current = null;
+      // Drop anything that isn't the live request for the live game.
+      if (requestId !== botRequestRef.current || gameId !== gameIdRef.current) return;
+      if (data.fen !== requestFen) return;
       const wait = Math.max(0, 500 - (Date.now() - started));
       setTimeout(() => {
-        if (liveFenRef.current !== data.fen) return; // position changed meanwhile
+        // Re-validate at apply time: the position/game may have advanced or
+        // been undone while the minimum-think delay elapsed.
+        if (requestId !== botRequestRef.current || gameId !== gameIdRef.current) return;
+        if (liveFenRef.current !== data.fen) return;
         attemptMoveRef.current(
           data.from as Square,
           data.to as Square,
@@ -268,14 +315,23 @@ export default function App() {
       }, wait);
     };
     worker.addEventListener('message', onMessage);
-    worker.postMessage({ mode: 'play', fen: requestFen, level: botLevel });
-    return () => worker.removeEventListener('message', onMessage);
-  }, [botLevel, game.fen, game.turn, game.result, game.isReviewing]); // eslint-disable-line react-hooks/exhaustive-deps
+    worker.postMessage({ mode: 'play', fen: requestFen, level: botLevel, history: historyInput });
+    return () => {
+      worker.removeEventListener('message', onMessage);
+      // Invalidate this request if the effect is torn down (new game, undo,
+      // PGN load, opponent/color switch, or unmount) before it resolves.
+      if (botRequestRef.current === requestId) botRequestRef.current++;
+    };
+  }, [botLevel, engineColor, game.fen, game.turn, game.result, game.isReviewing]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const bottomColor: Color = orientation === 'white' ? 'w' : 'b';
   const topColor: Color = bottomColor === 'w' ? 'b' : 'w';
   const nameFor = (color: Color) =>
-    botLevel !== null && color === 'b' ? `${BOTS[botLevel - 1].name} (${BOTS[botLevel - 1].rating})` : color === 'w' ? 'White' : 'Black';
+    sideFor(color) === 'engine'
+      ? `${BOTS[botLevel! - 1].name} (${BOTS[botLevel! - 1].rating})`
+      : color === 'w'
+        ? 'White'
+        : 'Black';
   const topName = nameFor(topColor);
   const bottomName = nameFor(bottomColor);
 
@@ -338,7 +394,9 @@ export default function App() {
       : !game.isReviewing &&
       !game.result &&
       !pendingPromotion &&
-      !(botLevel !== null && game.turn === 'b');
+      // During a bot game the human may move only on their own turn — i.e.
+      // never while it is the engine's color to move.
+      !(botLevel !== null && game.turn === engineColor);
   const theme = THEMES[settings.theme];
 
   const checkSquare = useMemo(() => {
@@ -777,10 +835,16 @@ export default function App() {
       setPendingPromotion(null);
       return;
     }
-    // Vs a bot, undo both the bot's reply and your own move.
-    if (botLevel !== null && game.plyCount >= 2) {
-      game.undo();
-      game.undo();
+    if (botLevel !== null && engineColor !== null) {
+      // Vs a bot, undo back to the human's turn: the engine's reply AND the
+      // human's own move. `undoPliesForTurn` derives the exact ply count from
+      // the real mover-color history, so it is correct whether the engine
+      // opened as White (human just replied as Black) or the human is mid-move.
+      // Invalidate any in-flight engine reply BEFORE undoing so a stale
+      // bestmove can never land on the rolled-back position.
+      botRequestRef.current += 1;
+      const plies = undoPliesForTurn(game.moveColors, humanColor);
+      for (let i = 0; i < plies; i++) game.undo();
     } else {
       game.undo();
     }
@@ -790,8 +854,37 @@ export default function App() {
     if (game.plyCount > 0 && !game.result) {
       setConfirmState({ kind: 'newGame' });
     } else {
-      game.newGame();
+      startNewGame();
     }
+  }
+
+  /**
+   * Resolve the "play as" selector into a concrete color for this game.
+   * 'random' picks a side; explicit 'w'/'b' is honored directly.
+   */
+  function resolvePlayAs(choice: 'w' | 'b' | 'random'): Color {
+    if (choice === 'random') return Math.random() < 0.5 ? 'w' : 'b';
+    return choice;
+  }
+
+  /**
+   * Begin a fresh game: resolve the human's color, orient the board to it,
+   * invalidate any in-flight bot request (new game = new gameId), then reset.
+   * `bot` is the opponent the game is about to use (a bot level or 'human') —
+   * in human-vs-human there is no engine seat, so color/orientation are left
+   * alone to preserve the existing 2P experience.
+   */
+  function startNewGame(minutes?: number | null, bot: Opponent = opponent) {
+    if (typeof bot === 'number') {
+      const color = resolvePlayAs(playAsChoice);
+      setHumanColor(color);
+      // A bot game reads most naturally with the human's pieces at the bottom.
+      // (Flip Board remains available for free re-orientation.)
+      setOrientation(color === 'w' ? 'white' : 'black');
+    }
+    gameIdRef.current += 1; // invalidate pending engine responses
+    botRequestRef.current += 1;
+    game.newGame(minutes);
   }
 
   function switchOpponent(next: Opponent) {
@@ -801,11 +894,16 @@ export default function App() {
       return;
     }
     setOpponent(next);
-    game.newGame();
+    startNewGame(undefined, next);
   }
 
   function handleRematch() {
-    setOrientation((o) => (o === 'white' ? 'black' : 'white'));
+    // Swap colors for the rematch, then start a fresh game.
+    const next = humanColor === 'w' ? 'b' : 'w';
+    setHumanColor(next);
+    setOrientation(next === 'w' ? 'white' : 'black');
+    gameIdRef.current += 1;
+    botRequestRef.current += 1;
     game.newGame();
     setShowResultModal(true);
   }
@@ -815,7 +913,7 @@ export default function App() {
     if (game.plyCount > 0 && !game.result) {
       setConfirmState({ kind: 'timeControl', minutes });
     } else {
-      game.newGame(minutes);
+      startNewGame(minutes);
     }
   }
 
@@ -832,31 +930,33 @@ export default function App() {
     if (game.plyCount > 0 && !game.result) {
       setConfirmState({ kind: 'loadGame', game: saved });
     } else {
-      game.loadGame(saved.pgn, resultFromSaved(saved));
-      analyzedPgnRef.current = saved.pgn;
-      setReport(saved.report ?? null);
-      setAnalysisProgress(null);
-      setReportOpen(false);
-      setSelected(null);
+      applyLoadedGame(saved);
     }
+  }
+
+  /** Load a saved PGN into a fresh context, invalidating any pending engine request. */
+  function applyLoadedGame(saved: SavedGame) {
+    gameIdRef.current += 1;
+    botRequestRef.current += 1;
+    game.loadGame(saved.pgn, resultFromSaved(saved));
+    analyzedPgnRef.current = saved.pgn;
+    setReport(saved.report ?? null);
+    setAnalysisProgress(null);
+    setReportOpen(false);
+    setSelected(null);
   }
 
   function confirmAction() {
     if (!confirmState) return;
     if (confirmState.kind === 'resign') game.resign(game.turn);
-    else if (confirmState.kind === 'newGame') game.newGame();
+    else if (confirmState.kind === 'newGame') startNewGame();
     else if (confirmState.kind === 'draw') game.agreeDraw();
-    else if (confirmState.kind === 'timeControl') game.newGame(confirmState.minutes);
+    else if (confirmState.kind === 'timeControl') startNewGame(confirmState.minutes);
     else if (confirmState.kind === 'opponent') {
       setOpponent(confirmState.next);
-      game.newGame();
+      startNewGame(undefined, confirmState.next);
     } else if (confirmState.kind === 'loadGame') {
-      game.loadGame(confirmState.game.pgn, resultFromSaved(confirmState.game));
-      analyzedPgnRef.current = confirmState.game.pgn;
-      setReport(confirmState.game.report ?? null);
-      setAnalysisProgress(null);
-      setReportOpen(false);
-      setSelected(null);
+      applyLoadedGame(confirmState.game);
     }
     setConfirmState(null);
   }
@@ -1098,6 +1198,31 @@ export default function App() {
             </button>
           ))}
         </div>
+        {botLevel !== null && (
+          <div className='chips-row' aria-label='Play as'>
+            <span className='chips-label'>Play as</span>
+            {(
+              [
+                ['w', 'White'],
+                ['b', 'Black'],
+                ['random', 'Random'],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                className={`chip ${playAsChoice === value ? 'chip-active' : ''}`}
+                onClick={() => setPlayAsChoice(value)}
+                title={
+                  value === 'random'
+                    ? 'Random color each new game'
+                    : `Play ${label} against ${botName ?? 'the bot'} — applies on next New Game`
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
         <div className='controls'>
           <button className='btn btn-primary' onClick={requestNewGame}>
             New Game
