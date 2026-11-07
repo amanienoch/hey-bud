@@ -1,4 +1,7 @@
 import { Chess } from 'chess.js';
+import { THINK_BUDGET_MS } from './config';
+
+export { THINK_BUDGET_MS } from './config';
 
 /**
  * Shared chess search — single source of truth for the custom engine.
@@ -118,15 +121,14 @@ export const LEVELS: Array<[number, number, number]> = [
   [3, 0, 0],
 ];
 
-/** Soft think-time budget per level (ms). Maximus: 1800. */
-export const THINK_BUDGET_MS = 1800;
-
 /** Coach analysis: depth + time budget per position. */
 export const ANALYZE_MAX_DEPTH = 3;
 export const ANALYZE_BUDGET_MS = 400;
 
 /** Keep quiescence to a single capture ply so deep searches stay responsive. */
 export const QUIESCENCE_DEPTH = 1;
+/** Hard safety bound for capture/check-evasion extensions in quiescence. */
+export const MAX_QUIESCENCE_PLY = 16;
 
 export const MATE_SCORE = 99000;
 export const MATE_THRESHOLD = 90000;
@@ -264,26 +266,65 @@ export class TranspositionTable {
   }
 }
 
-export type SearchStats = { nodes: number };
+export type SearchStats = { nodes: number; maxQuiescencePly?: number };
+
+export type SearchControl = {
+  /** Absolute deadline in the same time domain as `now`. */
+  deadlineMs?: number;
+  now?: () => number;
+  shouldAbort?: () => boolean;
+};
 
 export type SearchContext = {
   tt: TranspositionTable | null;
   stats: SearchStats;
   ordering: OrderingMode;
   quiescenceDepth: number;
+  control?: SearchControl;
 };
 
 export function createContext(opts?: {
   tt?: TranspositionTable | null;
+  stats?: SearchStats;
   ordering?: OrderingMode;
   quiescenceDepth?: number;
+  control?: SearchControl;
 }): SearchContext {
   return {
     tt: opts?.tt ?? null,
-    stats: { nodes: 0 },
+    stats: opts?.stats ?? { nodes: 0 },
     ordering: opts?.ordering ?? 'legacy',
     quiescenceDepth: opts?.quiescenceDepth ?? QUIESCENCE_DEPTH,
+    control: opts?.control,
   };
+}
+
+const SEARCH_ABORT = Symbol('search-abort');
+
+function monotonicNow(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+function checkSearchAbort(ctx: SearchContext): void {
+  const control = ctx.control;
+  if (!control) return;
+  if (control.shouldAbort?.()) throw SEARCH_ABORT;
+  if (
+    control.deadlineMs !== undefined &&
+    (control.now ?? monotonicNow)() >= control.deadlineMs
+  ) {
+    throw SEARCH_ABORT;
+  }
+}
+
+function visitNode(ctx: SearchContext, quiescencePly?: number): void {
+  ctx.stats.nodes++;
+  if (quiescencePly !== undefined) {
+    ctx.stats.maxQuiescencePly = Math.max(ctx.stats.maxQuiescencePly ?? 0, quiescencePly);
+  }
+  checkSearchAbort(ctx);
 }
 
 export function findHashMove(
@@ -305,8 +346,9 @@ export function quiesce(
   ctx: SearchContext,
   generatedMoves?: Array<{ from: string; to: string; captured?: string; promotion?: string; san?: string }>,
   ply = 0,
+  qply = 0,
 ): number {
-  ctx.stats.nodes++;
+  visitNode(ctx, qply);
   const moves = generatedMoves ?? game.moves({ verbose: true });
   if (moves.length === 0) {
     return game.isCheck() ? -MATE_SCORE + ply * MATE_PLY_FACTOR : 0;
@@ -314,26 +356,45 @@ export function quiesce(
   if (game.isDraw()) return 0;
 
   if (game.isCheck()) {
+    if (qply >= MAX_QUIESCENCE_PLY) {
+      let best = -Infinity;
+      for (const move of moves) {
+        checkSearchAbort(ctx);
+        game.move(move as never);
+        let score: number;
+        try {
+          ctx.stats.nodes++;
+          checkSearchAbort(ctx);
+          const replies = game.moves({ verbose: true });
+          if (replies.length === 0) {
+            score = game.isCheck() ? MATE_SCORE - (ply + 1) * MATE_PLY_FACTOR : 0;
+          } else if (game.isDraw() || game.isCheck()) {
+            // At the hard horizon, an unresolved check is neutral rather than
+            // incorrectly treated as a stand-pat evaluation.
+            score = 0;
+          } else {
+            score = -evaluate(game);
+          }
+        } finally {
+          game.undo();
+        }
+        if (score > best) best = score;
+        if (best > alpha) alpha = best;
+        if (alpha >= beta) break;
+      }
+      return best;
+    }
+
     let best = -Infinity;
     for (const move of moves) {
+      checkSearchAbort(ctx);
       game.move(move as never);
       let score: number;
-      if (qdepth <= 0) {
-        ctx.stats.nodes++;
-        const replies = game.moves({ verbose: true });
-        if (replies.length === 0) {
-          score = game.isCheck() ? MATE_SCORE - (ply + 1) * MATE_PLY_FACTOR : 0;
-        } else if (game.isDraw()) {
-          score = 0;
-        } else if (game.isCheck()) {
-          score = -quiesce(game, -beta, -alpha, 0, ctx, replies, ply + 1);
-        } else {
-          score = -evaluate(game);
-        }
-      } else {
-        score = -quiesce(game, -beta, -alpha, qdepth - 1, ctx, undefined, ply + 1);
+      try {
+        score = -quiesce(game, -beta, -alpha, qdepth - 1, ctx, undefined, ply + 1, qply + 1);
+      } finally {
+        game.undo();
       }
-      game.undo();
       if (score > best) best = score;
       if (best > alpha) alpha = best;
       if (alpha >= beta) break;
@@ -342,7 +403,7 @@ export function quiesce(
   }
 
   const standPat = evaluate(game);
-  if (qdepth === 0) return standPat;
+  if (qdepth <= 0 || qply >= MAX_QUIESCENCE_PLY) return standPat;
   if (standPat >= beta) return beta;
   if (standPat > alpha) alpha = standPat;
   const captures = orderMoves(
@@ -351,9 +412,14 @@ export function quiesce(
     ctx.ordering,
   );
   for (const move of captures) {
+    checkSearchAbort(ctx);
     game.move(move as never);
-    const score = -quiesce(game, -beta, -alpha, qdepth - 1, ctx, undefined, ply + 1);
-    game.undo();
+    let score: number;
+    try {
+      score = -quiesce(game, -beta, -alpha, qdepth - 1, ctx, undefined, ply + 1, qply + 1);
+    } finally {
+      game.undo();
+    }
     if (score >= beta) return beta;
     if (score > alpha) alpha = score;
   }
@@ -368,7 +434,7 @@ export function negamax(
   ply: number,
   ctx: SearchContext,
 ): number {
-  ctx.stats.nodes++;
+  visitNode(ctx);
   const moves = game.moves({ verbose: true });
   if (moves.length === 0) {
     return game.isCheck() ? -MATE_SCORE + ply * MATE_PLY_FACTOR : 0;
@@ -405,9 +471,14 @@ export function negamax(
   let best = -Infinity;
   let bestMove = ordered[0];
   for (const move of ordered) {
+    checkSearchAbort(ctx);
     game.move(move);
-    const score = -negamax(game, depth - 1, -beta, -alpha, ply + 1, ctx);
-    game.undo();
+    let score: number;
+    try {
+      score = -negamax(game, depth - 1, -beta, -alpha, ply + 1, ctx);
+    } finally {
+      game.undo();
+    }
     if (score > best) {
       best = score;
       bestMove = move;
@@ -441,8 +512,13 @@ export const MODIFIED_CONFIG: SearchConfig = { useTT: true, ordering: 'mvv-lva' 
 
 export type PositionStats = { nodes: number; elapsedMs: number; nps: number; depthReached: number };
 
-function finalizeStats(stats: SearchStats, startedAt: number, depthReached: number): PositionStats {
-  const elapsedMs = Date.now() - startedAt;
+function finalizeStats(
+  stats: SearchStats,
+  startedAt: number,
+  depthReached: number,
+  now: () => number = monotonicNow,
+): PositionStats {
+  const elapsedMs = Math.max(0, Math.round(now() - startedAt));
   return {
     nodes: stats.nodes,
     elapsedMs,
@@ -461,7 +537,7 @@ export function analyzePosition(
   // search and the history-sensitive TT key actually work — a FEN cannot.
   const game = typeof input === 'string' ? new Chess(input) : input;
   const fen = game.fen();
-  const startedAt = Date.now();
+  const startedAt = monotonicNow();
   const tt = config.useTT ? new TranspositionTable() : null;
   const stats: SearchStats = { nodes: 0 };
   const moves = game.moves({ verbose: true });
@@ -476,19 +552,23 @@ export function analyzePosition(
     let aborted = false;
     for (const { move } of scored) {
       game.move(move);
-      const raw = -negamax(game, depth - 1, -Infinity, Infinity, 1, {
-        tt,
-        stats,
-        ordering: config.ordering,
-        quiescenceDepth: QUIESCENCE_DEPTH,
-      });
-      game.undo();
+      let raw: number;
+      try {
+        raw = -negamax(game, depth - 1, -Infinity, Infinity, 1, {
+          tt,
+          stats,
+          ordering: config.ordering,
+          quiescenceDepth: QUIESCENCE_DEPTH,
+        });
+      } finally {
+        game.undo();
+      }
       if (!Number.isFinite(raw)) {
         aborted = true;
         break;
       }
       iteration.push({ move, score: raw });
-      if (depth > 1 && Date.now() - startedAt > budgetMs) {
+      if (depth > 1 && monotonicNow() - startedAt > budgetMs) {
         aborted = true;
         break;
       }
@@ -534,13 +614,17 @@ export function searchFixedDepth(
   let bestScore = -Infinity;
   for (const move of moves) {
     game.move(move);
-    const raw = -negamax(game, depth - 1, -Infinity, Infinity, 1, {
-      tt,
-      stats,
-      ordering: config.ordering,
-      quiescenceDepth: QUIESCENCE_DEPTH,
-    });
-    game.undo();
+    let raw: number;
+    try {
+      raw = -negamax(game, depth - 1, -Infinity, Infinity, 1, {
+        tt,
+        stats,
+        ordering: config.ordering,
+        quiescenceDepth: QUIESCENCE_DEPTH,
+      });
+    } finally {
+      game.undo();
+    }
     if (raw > bestScore) {
       bestScore = raw;
       best = { from: move.from, to: move.to };
@@ -556,20 +640,35 @@ export type PlayResult = {
   promotion?: string;
   stats: PositionStats;
   depthReached: number;
+  iterationCompleted: boolean;
 };
 
 export function playSearch(
   input: string | Chess,
   level: number,
   config: SearchConfig = MODIFIED_CONFIG,
+  control: SearchControl = {},
 ): PlayResult | null {
   // Accept a bare FEN or a live Chess instance (see analyzePosition) so the
   // search sees real repetition history when the caller can supply it.
   const game = typeof input === 'string' ? new Chess(input) : input;
   const [maxDepth, noise, blunder] = LEVELS[Math.max(0, Math.min(LEVELS.length - 1, level - 1))];
-  const startedAt = Date.now();
+  const now = control.now ?? monotonicNow;
+  const startedAt = now();
+  const searchControl: SearchControl = {
+    ...control,
+    now,
+    deadlineMs: control.deadlineMs ?? startedAt + THINK_BUDGET_MS,
+  };
   const tt = config.useTT ? new TranspositionTable() : null;
   const stats: SearchStats = { nodes: 0 };
+  const ctx = createContext({
+    tt,
+    stats,
+    ordering: config.ordering,
+    quiescenceDepth: QUIESCENCE_DEPTH,
+    control: searchControl,
+  });
   const moves = game.moves({ verbose: true });
   if (moves.length === 0) return null;
   let scored = moves.map((move) => ({ move, score: -Infinity }));
@@ -578,22 +677,25 @@ export function playSearch(
     const iteration: Array<{ move: (typeof moves)[number]; score: number }> = [];
     let alpha = -Infinity;
     let aborted = false;
-    for (const { move } of scored) {
-      game.move(move);
-      const childBeta = alpha === -Infinity ? Infinity : -alpha + 1;
-      const raw = -negamax(game, depth - 1, -Infinity, childBeta, 1, {
-        tt,
-        stats,
-        ordering: config.ordering,
-        quiescenceDepth: QUIESCENCE_DEPTH,
-      });
-      game.undo();
-      iteration.push({ move, score: raw });
-      if (raw > alpha) alpha = raw;
-      if (Date.now() - startedAt > THINK_BUDGET_MS) {
-        aborted = true;
-        break;
+    try {
+      checkSearchAbort(ctx);
+      for (const { move } of scored) {
+        checkSearchAbort(ctx);
+        game.move(move);
+        const childBeta = alpha === -Infinity ? Infinity : -alpha + 1;
+        let raw: number;
+        try {
+          raw = -negamax(game, depth - 1, -Infinity, childBeta, 1, ctx);
+        } finally {
+          game.undo();
+        }
+        checkSearchAbort(ctx);
+        iteration.push({ move, score: raw });
+        if (raw > alpha) alpha = raw;
       }
+    } catch (error) {
+      if (error !== SEARCH_ABORT) throw error;
+      aborted = true;
     }
     if (aborted) break;
     depthReached = depth;
@@ -601,8 +703,8 @@ export function playSearch(
       .map((e) => ({ ...e, score: e.score + (noise > 0 ? (Math.random() * 2 - 1) * noise : 0) }))
       .sort((a, b) => b.score - a.score);
   }
-  let chosen = scored[0].move;
-  if (blunder > 0 && Math.random() < blunder) {
+  let chosen = depthReached > 0 ? scored[0].move : moves[0];
+  if (depthReached > 0 && blunder > 0 && Math.random() < blunder) {
     const pool = scored.slice(0, Math.max(1, Math.ceil(scored.length / 3)));
     chosen = pool[Math.floor(Math.random() * pool.length)].move;
   }
@@ -610,7 +712,8 @@ export function playSearch(
     from: chosen.from,
     to: chosen.to,
     promotion: chosen.promotion,
-    stats: finalizeStats(stats, startedAt, depthReached),
+    stats: finalizeStats(stats, startedAt, depthReached, now),
     depthReached,
+    iterationCompleted: depthReached > 0,
   };
 }

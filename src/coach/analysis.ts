@@ -2,6 +2,12 @@ import { Chess } from 'chess.js';
 import { gradeFor, accuracyFromMoves, gradeCounts, type Grade } from './grades';
 import { commentFor } from './commentary';
 import { detectOpening } from './openings';
+import {
+  isAnalyzeWorkerResponse,
+  nextRequestId,
+  type AnalyzeRequest,
+  type AnalyzeResponse as WorkerAnalyzeResponse,
+} from '../engine/protocol';
 
 export type PlyAnalysis = {
   grade: Grade;
@@ -23,11 +29,7 @@ export type GameReport = {
   opening: string | null;
 };
 
-export type AnalyzeResponse = {
-  fen: string;
-  best: { from: string; to: string } | null;
-  moves: Array<{ from: string; to: string; san: string; score: number }>;
-};
+export type AnalyzeResponse = WorkerAnalyzeResponse;
 
 const PIECE_MATERIAL: Record<string, number> = { p: 100, n: 300, b: 300, r: 500, q: 900 };
 
@@ -58,19 +60,55 @@ export function requestAnalysis(
   maxTimeMs: number,
 ): Promise<AnalyzeResponse | null> {
   return new Promise((resolve) => {
-    const onMessage = (e: MessageEvent<AnalyzeResponse>) => {
-      if (e.data.fen !== fen) return; // stale; keep waiting for ours
-      engine.removeEventListener('message', onMessage);
-      resolve(e.data);
+    const request: AnalyzeRequest = {
+      mode: 'analyze',
+      requestId: nextRequestId(),
+      gameId: 0,
+      fen,
+      maxTimeMs,
     };
-    engine.addEventListener('message', onMessage);
-    engine.postMessage({ mode: 'analyze', fen, maxTimeMs });
-    // Watchdog: normally far beyond the engine budget, but prevents a lost
-    // reply from hanging the whole analysis.
-    setTimeout(() => {
+    let settled = false;
+    const finish = (response: AnalyzeResponse | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       engine.removeEventListener('message', onMessage);
-      resolve(null);
-    }, Math.max(15000, maxTimeMs * 10));
+      engine.removeEventListener('error', onError);
+      engine.removeEventListener('messageerror', onMessageError);
+      resolve(response);
+    };
+    const onMessage: EventListener = (event) => {
+      const data = (event as MessageEvent<unknown>).data;
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        (data as Partial<AnalyzeRequest>).requestId !== request.requestId ||
+        (data as Partial<AnalyzeRequest>).gameId !== request.gameId ||
+        (data as Partial<AnalyzeRequest>).fen !== request.fen
+      ) {
+        return;
+      }
+      if (!isAnalyzeWorkerResponse(data, request) || data.type === 'error') {
+        finish(null);
+        return;
+      }
+      finish(data);
+    };
+    const onError: EventListener = () => finish(null);
+    const onMessageError: EventListener = () => finish(null);
+    const timer = setTimeout(
+      () => finish(null),
+      Math.max(15000, maxTimeMs * 10),
+    );
+
+    engine.addEventListener('message', onMessage);
+    engine.addEventListener('error', onError);
+    engine.addEventListener('messageerror', onMessageError);
+    try {
+      engine.postMessage(request);
+    } catch {
+      finish(null);
+    }
   });
 }
 

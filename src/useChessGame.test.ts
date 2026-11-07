@@ -97,4 +97,14 @@ describe('undo target color', () => {
     expect(undoPliesForTurn(colors('e4', 'e5', 'Nf3', 'Nc6'), 'w')).toBe(2);
     expect(undoPliesForTurn(colors('e4', 'e5', 'Nf3'), 'w')).toBe(1);
   });
+
+  it('documented edge: engine-as-White opens, human Black undoes before replying', () => {
+    // Engine played e4 (White); human Black has NOT yet moved. history=['w'].
+    // undoPliesForTurn finds no 'b' mover, so it returns history.length (1):
+    // undoing removes the engine's opening move and returns to the start, where
+    // it is White to move — meaning the engine is free to open AGAIN. This is
+    // the existing UX and is preserved intentionally: undoing before your first
+    // reply effectively asks for a different opening. Documented via the test.
+    expect(undoPliesForTurn(colors('e4'), 'b')).toBe(1);
+  });
 });

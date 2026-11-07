@@ -93,7 +93,16 @@ describe('positionHistory + replayPosition', () => {
 });
 
 describe('undoPliesForTurn', () => {
-  const colors = (...sans: string[]): Color[] => gameAfter(...sans).history({ verbose: true }).map(m => m.color);
+  const colors = (...sans: string[]): Color[] =>
+    gameAfter(...sans).history({ verbose: true }).map((m) => m.color);
+
+  /** Apply undoPliesForTurn then undo on a real Chess; return the resulting turn. */
+  function turnAfterUndo(game: Chess, moverColor: Color): Color {
+    const history = game.history({ verbose: true }).map((m) => m.color);
+    const plies = undoPliesForTurn(history, moverColor);
+    for (let i = 0; i < plies; i++) game.undo();
+    return game.turn();
+  }
 
   it('returns 0 for an empty game', () => {
     expect(undoPliesForTurn([], 'w')).toBe(0);
@@ -101,30 +110,88 @@ describe('undoPliesForTurn', () => {
   });
 
   it('undoes 1 ply right after the human (White) moved, before engine reply', () => {
-    // Human played e4 (W); engine has not replied. Undo -> White to move again.
     expect(undoPliesForTurn(colors('e4'), 'w')).toBe(1);
   });
 
   it('undoes 2 plies after a complete engine reply (human White)', () => {
-    // e4(W) e5(B) Nf3(W): undo -> back to White's turn before Nf3.
     expect(undoPliesForTurn(colors('e4', 'e5', 'Nf3'), 'w')).toBe(1);
-    // After engine also replies (..Nc6 B): human White wants to take back Nf3+Nc6.
     expect(undoPliesForTurn(colors('e4', 'e5', 'Nf3', 'Nc6'), 'w')).toBe(2);
   });
 
   it('undoes correctly when the engine opened as White (human Black)', () => {
-    // Engine e4(W), human e5(B) just moved; undo -> Black to move again (1 ply).
     expect(undoPliesForTurn(colors('e4', 'e5'), 'b')).toBe(1);
-    // Engine e4, human e5, engine Nf3: undo -> human Black turn (2 plies).
     expect(undoPliesForTurn(colors('e4', 'e5', 'Nf3'), 'b')).toBe(2);
   });
 
   it('takes back to the start when only the engine has moved', () => {
-    // Engine played e4 as White; human Black has not moved. Undo -> Black to move
-    // at start (engine's first move is taken back so the human can face a fresh
-    // White move or start over). 1 ply leaves 'w' to move, not 'b', so it
-    // walks to the only Black-to-move boundary, which is the start here.
     expect(undoPliesForTurn(colors('e4'), 'b')).toBe(1);
+  });
+
+  // --- Verify the ACTUAL turn after undo on real Chess instances ---
+
+  it('restores the human (White) turn after undo — standard start', () => {
+    const g = gameAfter('e4', 'e5', 'Nf3', 'Nc6');
+    expect(turnAfterUndo(g, 'w')).toBe('w'); // back to White to move (pre-Nf3)
+    // And the last remaining move is the engine's Black reply (e5 context).
+    expect(g.history().length).toBe(2);
+  });
+
+  it('restores the human (Black) turn after undo — standard start', () => {
+    const g = gameAfter('e4', 'e5', 'Nf3');
+    expect(turnAfterUndo(g, 'b')).toBe('b'); // back to Black to move (pre-e5... wait)
+    // After undoing 2 plies (Nf3 + e5) only e4 remains -> Black to move.
+    expect(g.history().length).toBe(1);
+  });
+
+  it('handles a custom-FEN game that STARTS with Black to move', () => {
+    // Black king h1, White king e1, Black to move (kings not adjacent -> legal).
+    // Engine=White, human=Black.
+    const g = new Chess('8/8/8/8/8/8/8/4K2k b - - 0 1');
+    g.move('Kg2'); // Black (human) moves
+    g.move('Kd2'); // White (engine) replies
+    g.move('Kf3'); // Black (human) moves again
+    const history = g.history({ verbose: true }).map((m) => m.color); // ['b','w','b']
+    // Human Black wants their move back -> undo 1 ply lands on Black's turn.
+    expect(undoPliesForTurn(history, 'b')).toBe(1);
+    expect(turnAfterUndo(g, 'b')).toBe('b');
+    expect(g.history().length).toBe(2); // Kg2, Kd2 remain; Kf3 undone
+  });
+
+  it('handles a custom-FEN Black-start where the human is White', () => {
+    const g = new Chess('8/8/8/8/8/8/8/4K2k b - - 0 1');
+    g.move('Kg2'); // Black (engine) opens
+    g.move('Kd2'); // White (human) replies
+    const history = g.history({ verbose: true }).map((m) => m.color); // ['b','w']
+    // Human White just moved; undo -> White to move again.
+    expect(undoPliesForTurn(history, 'w')).toBe(1);
+    expect(turnAfterUndo(g, 'w')).toBe('w');
+    expect(g.history().length).toBe(1);
+  });
+
+  it('undo right after the human moved on a Black-start custom FEN (no engine reply yet)', () => {
+    const g = new Chess('8/8/8/8/8/8/8/4K2k b - - 0 1');
+    g.move('Kg2'); // b (engine)
+    g.move('Kd2'); // w (human)
+    g.move('Kf3'); // b (engine)
+    g.move('Kc3'); // w (human) just moved — engine has NOT replied
+    const history = g.history({ verbose: true }).map((m) => m.color); // [b,w,b,w]
+    // Undo 1 ply removes the human's move -> White (human) to move again.
+    expect(undoPliesForTurn(history, 'w')).toBe(1);
+    expect(turnAfterUndo(g, 'w')).toBe('w');
+    expect(g.history().length).toBe(3);
+  });
+
+  it('undo after a complete engine reply on a Black-start custom FEN', () => {
+    const g = new Chess('8/8/8/8/8/8/8/4K2k b - - 0 1');
+    g.move('Kg2'); // b (engine)
+    g.move('Kd2'); // w (human)
+    g.move('Kf3'); // b (engine reply)
+    const history = g.history({ verbose: true }).map((m) => m.color); // [b,w,b]
+    // Human White wants to redo their move -> undo human's move + engine's
+    // reply = 2 plies lands on White's turn after the engine's opening Kg2.
+    expect(undoPliesForTurn(history, 'w')).toBe(2);
+    expect(turnAfterUndo(g, 'w')).toBe('w');
+    expect(g.history().length).toBe(1); // only Kg2 (engine open) remains
   });
 });
 

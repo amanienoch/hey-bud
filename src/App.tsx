@@ -35,6 +35,21 @@ import {
   turnOf,
   type ExplorationState,
 } from './exploration';
+import {
+  nextRequestId,
+  type FallbackMoveResponse,
+  type PlayRequest,
+} from './engine/protocol';
+import {
+  findLegalFallback,
+  createRecoveryApplier,
+  isLegalResponseMove,
+  recoverBotMove,
+  requestForAttempt,
+  retryBudgetFromClock,
+  WORKER_TIMEOUT_GRACE_MS,
+} from './engine/recovery';
+import { PlayWorkerClient, WorkerRequestError } from './engine/workerClient';
 
 const FILES = 'abcdefgh';
 const HISTORY_KEY = 'chess.history.v1';
@@ -65,6 +80,41 @@ const CAPTURE_STYLE = {
   background: 'radial-gradient(circle, transparent 54%, rgba(0, 0, 0, 0.16) 56%)',
 };
 
+type DevelopmentFaultMode =
+  | 'retry-succeeds'
+  | 'both-fail'
+  | 'crash-retry-succeeds'
+  | 'low-clock';
+
+function getDevelopmentFaultMode(): DevelopmentFaultMode | null {
+  const mode = new URLSearchParams(window.location.search).get('engineFault');
+  return mode === 'retry-succeeds' ||
+    mode === 'both-fail' ||
+    mode === 'crash-retry-succeeds' ||
+    mode === 'low-clock'
+    ? mode
+    : null;
+}
+
+function createDevelopmentIncompleteResponse(request: PlayRequest): FallbackMoveResponse {
+  const move = findLegalFallback(request.fen);
+  if (!move) throw new Error('Cannot inject an incomplete result for a terminal position.');
+  return {
+    requestId: request.requestId,
+    gameId: request.gameId,
+    fen: request.fen,
+    type: 'move',
+    mode: 'play',
+    engine: 'custom',
+    outcome: 'fallback',
+    ...move,
+    stats: { nodes: 0, elapsedMs: 0, nps: 0, depthReached: 0 },
+    depthReached: 0,
+    iterationCompleted: false,
+    attempt: request.attempt,
+  };
+}
+
 type ConfirmState =
   | { kind: 'resign' }
   | { kind: 'newGame' }
@@ -90,8 +140,22 @@ function saveSavedGames(games: SavedGame[]) {
   }
 }
 
+function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
+  });
+}
+
 export default function App() {
   const game = useChessGame();
+  const developmentFaultMode = import.meta.env.DEV ? getDevelopmentFaultMode() : null;
   const [orientation, setOrientation] = useState<'white' | 'black'>('white');
   const [selected, setSelected] = useState<Square | null>(null);
   const [pendingPromotion, setPendingPromotion] = useState<{ from: Square; to: Square } | null>(
@@ -115,6 +179,9 @@ export default function App() {
   const [playAsChoice, setPlayAsChoice] = useState<'w' | 'b' | 'random'>('w');
   const [humanColor, setHumanColor] = useState<Color>('w');
   const [report, setReport] = useState<GameReport | null>(null);
+  const [botFallbackNotice, setBotFallbackNotice] = useState<{ fen: string; message: string } | null>(
+    null,
+  );
   const [analysisProgress, setAnalysisProgress] = useState<{ done: number; total: number } | null>(
     null,
   );
@@ -246,27 +313,32 @@ export default function App() {
     if (game.result) setShowResultModal(true);
   }, [game.result]);
 
-  // Bot engine worker lifecycle
-  const workerRef = useRef<Worker | null>(null);
-  /**
-   * Stale-response guards. `botRequestRef` is a monotonically increasing id;
-   * it is bumped every time a new request is dispatched AND whenever the
-   * position/game changes underneath a pending request (undo, new game, PGN
-   * load, color/opponent switch). A `bestmove` is applied only while it is
-   * still the live request — never because a FEN happens to match.
-   */
+  // One worker client belongs to gameplay only; Coach owns its analysis worker.
+  const botWorkerRef = useRef<PlayWorkerClient | null>(null);
+  if (!botWorkerRef.current) {
+    botWorkerRef.current = new PlayWorkerClient(
+      () =>
+        new Worker(new URL('./engine/chessEngine.worker.ts', import.meta.url), {
+          type: 'module',
+        }),
+    );
+  }
+  const botWorker = botWorkerRef.current;
+  const activeBotAbortRef = useRef<AbortController | null>(null);
+  // The operation ID cancels the whole logical turn; every worker attempt also
+  // gets a distinct request ID, even when its FEN is identical.
   const botRequestRef = useRef(0);
   const gameIdRef = useRef(0);
-  useEffect(() => {
-    const worker = new Worker(new URL('./engine/chessEngine.worker.ts', import.meta.url), {
-      type: 'module',
-    });
-    workerRef.current = worker;
-    return () => {
-      worker.terminate();
-      workerRef.current = null;
-    };
-  }, []);
+  const clockRef = useRef(game.clock);
+  clockRef.current = game.clock;
+  useEffect(() => () => botWorker.dispose(), [botWorker]);
+
+  function invalidateBotRequest() {
+    botRequestRef.current += 1;
+    activeBotAbortRef.current?.abort();
+    activeBotAbortRef.current = null;
+    botWorker.dispose();
+  }
 
   // The engine moves for `engineColor` whenever it is that side's turn.
   const attemptMoveRef = useRef(game.attemptMove);
@@ -282,45 +354,136 @@ export default function App() {
   useEffect(() => {
     if (botLevel === null || engineColor === null || game.result || game.isReviewing) return;
     if (game.turn !== engineColor) return;
-    const worker = workerRef.current;
-    if (!worker) return;
+
     const requestFen = game.fen;
-    const requestId = ++botRequestRef.current;
+    const operationId = ++botRequestRef.current;
     const gameId = gameIdRef.current;
-    // Reconstructable history so the engine sees repetition + full context
-    // (FEN alone cannot carry it). Read live from the game via the ref.
     const historyInput: PositionInput = historyRef.current;
-    const started = Date.now();
-    const onMessage = (e: MessageEvent) => {
-      const data = e.data as {
-        fen: string;
-        from: string;
-        to: string;
-        promotion?: string;
-      };
-      // Drop anything that isn't the live request for the live game.
-      if (requestId !== botRequestRef.current || gameId !== gameIdRef.current) return;
-      if (data.fen !== requestFen) return;
-      const wait = Math.max(0, 500 - (Date.now() - started));
-      setTimeout(() => {
-        // Re-validate at apply time: the position/game may have advanced or
-        // been undone while the minimum-think delay elapsed.
-        if (requestId !== botRequestRef.current || gameId !== gameIdRef.current) return;
-        if (liveFenRef.current !== data.fen) return;
+    const controller = new AbortController();
+    activeBotAbortRef.current = controller;
+    const startedAt =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      operationId === botRequestRef.current &&
+      gameId === gameIdRef.current &&
+      liveFenRef.current === requestFen &&
+      (!clockRef.current.timed ||
+        ((game.turn === 'w' ? clockRef.current.whiteMs : clockRef.current.blackMs) ?? 0) > 0);
+    let hasApplied = false;
+    const applyOutcome = createRecoveryApplier({
+      getCurrentFen: () => liveFenRef.current,
+      isCurrent,
+      applyMove: (move) =>
         attemptMoveRef.current(
-          data.from as Square,
-          data.to as Square,
-          (data.promotion ?? 'q') as PieceSymbol,
+          move.from as Square,
+          move.to as Square,
+          move.promotion as PieceSymbol | undefined,
+        ) !== null,
+    });
+
+    void recoverBotMove({
+      level: botLevel,
+      isCurrent,
+      getRetryBudgetMs: (configuredBudgetMs) =>
+        developmentFaultMode === 'low-clock'
+          ? null
+          : retryBudgetFromClock(configuredBudgetMs, clockRef.current, game.turn),
+      runAttempt: async (attempt, budgetMs) => {
+        const request = requestForAttempt(
+          {
+            mode: 'play',
+            requestId: nextRequestId(),
+            gameId,
+            fen: requestFen,
+            level: botLevel,
+            history: historyInput,
+          },
+          attempt,
+          budgetMs,
+          clockRef.current,
         );
-      }, wait);
-    };
-    worker.addEventListener('message', onMessage);
-    worker.postMessage({ mode: 'play', fen: requestFen, level: botLevel, history: historyInput });
+        if (developmentFaultMode === 'both-fail') {
+          throw new WorkerRequestError(`Injected worker failure for attempt ${attempt}.`);
+        }
+        if (developmentFaultMode === 'crash-retry-succeeds' && attempt === 0) {
+          botWorker.restart();
+          throw new WorkerRequestError('Injected worker crash.');
+        }
+        if (
+          (developmentFaultMode === 'retry-succeeds' ||
+            developmentFaultMode === 'low-clock') &&
+          attempt === 0
+        ) {
+          return createDevelopmentIncompleteResponse(request);
+        }
+        const response = await botWorker.request(
+          request,
+          budgetMs + WORKER_TIMEOUT_GRACE_MS,
+          controller.signal,
+        );
+        if (response.type === 'error' && response.recoverable) {
+          botWorker.restart();
+          throw new WorkerRequestError(response.message);
+        }
+        if (
+          response.type === 'move' &&
+          !isLegalResponseMove(requestFen, response)
+        ) {
+          botWorker.restart();
+          throw new WorkerRequestError('Worker returned an illegal move.');
+        }
+        if (
+          response.type === 'terminal' &&
+          new Chess(requestFen).moves({ verbose: true }).length !== 0
+        ) {
+          botWorker.restart();
+          throw new WorkerRequestError('Worker reported a non-terminal position as terminal.');
+        }
+        return response;
+      },
+      getLegalFallback: () => findLegalFallback(requestFen),
+    })
+      .then(async (outcome) => {
+        if (!isCurrent() || outcome.kind === 'discarded' || outcome.kind === 'terminal') return;
+        const move =
+          outcome.kind === 'searched' ? outcome.response : outcome.move;
+        const now =
+          typeof performance !== 'undefined' && typeof performance.now === 'function'
+            ? performance.now()
+            : Date.now();
+        const wait = Math.max(0, 500 - (now - startedAt));
+        await waitWithAbort(wait, controller.signal);
+        if (!isCurrent() || hasApplied) return;
+
+        const after = new Chess(requestFen);
+        after.move({ from: move.from, to: move.to, promotion: move.promotion });
+        if (!applyOutcome(outcome)) return;
+        hasApplied = true;
+
+        if (outcome.kind === 'fallback') {
+          setBotFallbackNotice({
+            fen: after.fen(),
+            message: `Legal fallback used after ${outcome.fallbackAfter}; no completed search.`,
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!isCurrent()) return;
+        console.error('Bot engine recovery failed.', error);
+        setBotFallbackNotice({
+          fen: requestFen,
+          message: 'Engine recovery failed; no move was applied.',
+        });
+      });
+
     return () => {
-      worker.removeEventListener('message', onMessage);
-      // Invalidate this request if the effect is torn down (new game, undo,
-      // PGN load, opponent/color switch, or unmount) before it resolves.
-      if (botRequestRef.current === requestId) botRequestRef.current++;
+      if (botRequestRef.current === operationId) botRequestRef.current += 1;
+      if (activeBotAbortRef.current === controller) activeBotAbortRef.current = null;
+      controller.abort();
+      botWorker.dispose();
     };
   }, [botLevel, engineColor, game.fen, game.turn, game.result, game.isReviewing]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -842,7 +1005,7 @@ export default function App() {
       // opened as White (human just replied as Black) or the human is mid-move.
       // Invalidate any in-flight engine reply BEFORE undoing so a stale
       // bestmove can never land on the rolled-back position.
-      botRequestRef.current += 1;
+      invalidateBotRequest();
       const plies = undoPliesForTurn(game.moveColors, humanColor);
       for (let i = 0; i < plies; i++) game.undo();
     } else {
@@ -883,7 +1046,7 @@ export default function App() {
       setOrientation(color === 'w' ? 'white' : 'black');
     }
     gameIdRef.current += 1; // invalidate pending engine responses
-    botRequestRef.current += 1;
+    invalidateBotRequest();
     game.newGame(minutes);
   }
 
@@ -903,7 +1066,7 @@ export default function App() {
     setHumanColor(next);
     setOrientation(next === 'w' ? 'white' : 'black');
     gameIdRef.current += 1;
-    botRequestRef.current += 1;
+    invalidateBotRequest();
     game.newGame();
     setShowResultModal(true);
   }
@@ -937,7 +1100,7 @@ export default function App() {
   /** Load a saved PGN into a fresh context, invalidating any pending engine request. */
   function applyLoadedGame(saved: SavedGame) {
     gameIdRef.current += 1;
-    botRequestRef.current += 1;
+    invalidateBotRequest();
     game.loadGame(saved.pgn, resultFromSaved(saved));
     analyzedPgnRef.current = saved.pgn;
     setReport(saved.report ?? null);
@@ -948,9 +1111,15 @@ export default function App() {
 
   function confirmAction() {
     if (!confirmState) return;
-    if (confirmState.kind === 'resign') game.resign(game.turn);
+    if (confirmState.kind === 'resign') {
+      invalidateBotRequest();
+      game.resign(game.turn);
+    }
     else if (confirmState.kind === 'newGame') startNewGame();
-    else if (confirmState.kind === 'draw') game.agreeDraw();
+    else if (confirmState.kind === 'draw') {
+      invalidateBotRequest();
+      game.agreeDraw();
+    }
     else if (confirmState.kind === 'timeControl') startNewGame(confirmState.minutes);
     else if (confirmState.kind === 'opponent') {
       setOpponent(confirmState.next);
@@ -992,7 +1161,9 @@ export default function App() {
         ? game.result.winner === null
           ? `Draw — ${game.result.reason}`
           : `${game.result.winner === 'w' ? 'White' : 'Black'} wins by ${game.result.reason}`
-        : botThinking
+        : botFallbackNotice?.fen === game.fen
+          ? botFallbackNotice.message
+          : botThinking
           ? `${botName} is thinking…`
           : botLevel !== null
             ? `Your move${game.inCheck ? ' — Check!' : ''}`

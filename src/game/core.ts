@@ -115,21 +115,22 @@ export function clockSnapshot(
  * human has just moved and the engine has not yet replied, and to the full
  * pair once it has. At the start of a game it returns whatever plies exist.
  *
- * `history` is the array of mover colors per ply (e.g. ['w','b','w']). Returns
- * the number of plies to undo (>= 0, < history.length when a human turn can be
- * restored, or history.length to take back to the start).
+ * `history` is the array of REAL mover colors per ply (`move.color`), not a
+ * parity guess. Using the actual mover colors is what makes this correct for
+ * custom-FEN games that begin with Black to move — a position such as
+ * `8/8/8/8/8/8/4k3/4K3 b - - 0 1` starts on Black, so "even ply = White" is
+ * false there. The side to move after undoing `k` plies is the color that
+ * played ply `n-k` (undoing a move returns the board to that mover's turn).
+ *
+ * Returns the number of plies to undo (>= 0, or history.length to take back to
+ * the start when the mover color never comes up).
  */
 export function undoPliesForTurn(history: Color[], moverColor: Color): number {
   const n = history.length;
   if (n === 0) return 0;
-  // Walk back until we land on a position where `moverColor` is to move.
-  // Side to move after k undos is the color that played ply (n-k). We want the
-  // smallest k>=1 such that the resulting position is `moverColor` to move.
-  // White always moves on even plies (0,2,4...), black on odd.
   for (let k = 1; k <= n; k++) {
-    const moverIdx = n - k; // ply index of the side now to move
-    const mover: Color = moverIdx % 2 === 0 ? 'w' : 'b';
-    if (mover === moverColor) return k;
+    const moverIdx = n - k; // ply index whose mover gets the turn after k undos
+    if (history[moverIdx] === moverColor) return k;
   }
   return n;
 }

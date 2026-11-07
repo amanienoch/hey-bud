@@ -12,6 +12,10 @@ import {
   evaluate,
   quiesce,
   MATE_SCORE,
+  MAX_QUIESCENCE_PLY,
+  MODIFIED_CONFIG,
+  playSearch,
+  searchFixedDepth,
 } from './search';
 
 describe('TranspositionTable', () => {
@@ -159,6 +163,90 @@ describe('search correctness', () => {
   });
 });
 
+describe('search deadlines and completed iterations', () => {
+  const tacticalFen = 'q3k3/8/8/8/8/8/8/R3K3 w - - 0 1';
+
+  it('aborts recursive search at an injected monotonic deadline', () => {
+    let tick = 0;
+    const result = playSearch(tacticalFen, 8, MODIFIED_CONFIG, {
+      now: () => tick++,
+      deadlineMs: 25,
+    });
+
+    expect(result).not.toBeNull();
+    expect(tick).toBeGreaterThanOrEqual(25);
+    expect(result!.stats.nodes).toBeGreaterThan(0);
+    expect(result!.depthReached).toBe(0);
+    expect(result!.iterationCompleted).toBe(false);
+  });
+
+  it('does not accept an iteration interrupted before its first completion', () => {
+    let tick = 0;
+    const legalMoves = new Chess(tacticalFen).moves({ verbose: true });
+    const result = playSearch(tacticalFen, 8, MODIFIED_CONFIG, {
+      now: () => tick++,
+      deadlineMs: 80,
+    });
+
+    expect(result).not.toBeNull();
+    expect(result!.depthReached).toBe(0);
+    expect(result!.iterationCompleted).toBe(false);
+    expect(result!.from).toBe(legalMoves[0].from);
+    expect(result!.to).toBe(legalMoves[0].to);
+  });
+
+  it('preserves the best move from a completed iteration when a later one aborts', () => {
+    let tick = 0;
+    const result = playSearch(tacticalFen, 8, MODIFIED_CONFIG, {
+      now: () => tick++,
+      deadlineMs: 100,
+    });
+    const depthOne = searchFixedDepth(tacticalFen, 1, MODIFIED_CONFIG);
+
+    expect(result).not.toBeNull();
+    expect(result!.depthReached).toBe(1);
+    expect(result!.iterationCompleted).toBe(true);
+    expect(result!.from).toBe(depthOne.best?.from);
+    expect(result!.to).toBe(depthOne.best?.to);
+  });
+
+  it('returns a legal deterministic fallback when no iteration completes', () => {
+    let tick = 0;
+    const game = new Chess(tacticalFen);
+    const expected = game.moves({ verbose: true })[0];
+    const result = playSearch(tacticalFen, 8, MODIFIED_CONFIG, {
+      now: () => tick++,
+      deadlineMs: 5,
+    });
+
+    expect(result).not.toBeNull();
+    expect(result!.iterationCompleted).toBe(false);
+    expect(result!.depthReached).toBe(0);
+    expect(game.moves({ verbose: true }).some((move) =>
+      move.from === result!.from && move.to === result!.to && move.promotion === result!.promotion,
+    )).toBe(true);
+    expect(result!.from).toBe(expected.from);
+    expect(result!.to).toBe(expected.to);
+  });
+
+  it('restores the original game after recursive cancellation', () => {
+    const game = new Chess();
+    for (const san of ['e4', 'e5', 'Nf3']) game.move(san);
+    const beforeFen = game.fen();
+    const beforeHistory = game.history();
+    let checks = 0;
+
+    const result = playSearch(game, 8, MODIFIED_CONFIG, {
+      shouldAbort: () => ++checks >= 5,
+    });
+
+    expect(result).not.toBeNull();
+    expect(result!.depthReached).toBe(0);
+    expect(game.fen()).toBe(beforeFen);
+    expect(game.history()).toEqual(beforeHistory);
+  });
+});
+
 describe('quiescence check handling', () => {
   it('searches every quiet check evasion without using stand pat', () => {
     const game = new Chess('k3r3/8/8/8/8/8/8/4K3 w - - 0 1');
@@ -207,6 +295,34 @@ describe('quiescence check handling', () => {
     expect(game.isCheckmate()).toBe(true);
     expect(quiesce(game, -Infinity, Infinity, 0, context)).toBe(-MATE_SCORE);
     expect(context.stats.nodes).toBe(1);
+  });
+
+  it('returns a draw score for stalemate at the quiescence frontier', () => {
+    const game = new Chess('7k/5Q2/6K1/8/8/8/8/8 b - - 0 1');
+    const context = createContext({ quiescenceDepth: 0 });
+    expect(game.isStalemate()).toBe(true);
+    expect(quiesce(game, -Infinity, Infinity, 0, context)).toBe(0);
+  });
+
+  it('bounds prolonged counterchecks while still searching legal evasions', () => {
+    const game = new Chess('4r2k/8/6Q1/8/8/8/8/4K3 w - - 0 1');
+    expect(game.isCheck()).toBe(true);
+    const evasions = game.moves({ verbose: true });
+    let hasCountercheck = false;
+    for (const move of evasions) {
+      game.move(move);
+      hasCountercheck ||= game.isCheck();
+      game.undo();
+    }
+    expect(hasCountercheck).toBe(true);
+
+    const originalFen = game.fen();
+    const context = createContext({ quiescenceDepth: 0 });
+    const result = quiesce(game, -Infinity, Infinity, 0, context, undefined, 0, MAX_QUIESCENCE_PLY - 1);
+
+    expect(Number.isFinite(result)).toBe(true);
+    expect(context.stats.maxQuiescencePly).toBe(MAX_QUIESCENCE_PLY);
+    expect(game.fen()).toBe(originalFen);
   });
 
   it('searches captures and quiet promotions outside check', () => {
