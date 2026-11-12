@@ -50,9 +50,24 @@ import {
   WORKER_TIMEOUT_GRACE_MS,
 } from './engine/recovery';
 import { PlayWorkerClient, WorkerRequestError } from './engine/workerClient';
+import {
+  MAINLINE_ID,
+  appendVariationMove,
+  buildLine,
+  createVariationTree,
+  fingerprintForGame,
+  getLineMoves,
+  isPromotionAt,
+  legalMovesAt,
+  normalizeVariationTree,
+  positionForLine,
+  toUciMove,
+  type VariationTree,
+} from './variations';
 
 const FILES = 'abcdefgh';
 const HISTORY_KEY = 'chess.history.v1';
+const COACH_REPORT_SCHEMA_VERSION = 1;
 
 const BOTS = [
   { name: 'Pip', rating: 250 },
@@ -126,7 +141,48 @@ type ConfirmState =
 
 function loadSavedGames(): SavedGame[] {
   try {
-    return JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]') as SavedGame[];
+    const raw = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]') as unknown;
+    if (!Array.isArray(raw)) return [];
+    return raw.flatMap((candidate, index) => {
+      if (!candidate || typeof candidate !== 'object') return [];
+      const value = candidate as Partial<SavedGame>;
+      if (typeof value.pgn !== 'string' || !value.pgn) return [];
+      try {
+        const loaded = new Chess();
+        loaded.loadPgn(value.pgn);
+        const verbose = loaded.history({ verbose: true });
+        const movesUci = Array.isArray(value.movesUci) && value.movesUci.length === verbose.length
+          ? value.movesUci
+          : verbose.map((move) => toUciMove(move));
+        const startFen = typeof value.startFen === 'string'
+          ? value.startFen
+          : verbose[0]?.before ?? new Chess().fen();
+        return [{
+          ...value,
+          id: Number.isFinite(value.id) ? value.id! : Date.now() + index,
+          date: typeof value.date === 'string' ? value.date : new Date().toLocaleString(),
+          result: typeof value.result === 'string' ? value.result : '*',
+          reason: typeof value.reason === 'string' ? value.reason : 'completed',
+          moves: Number.isSafeInteger(value.moves) ? value.moves! : movesUci.length,
+          startFen,
+          movesUci,
+          variations: normalizeVariationTree(value.variations, movesUci),
+        } as SavedGame];
+      } catch {
+        // Preserve legacy/corrupt records for the History panel instead of
+        // silently deleting a game or its saved report during migration.
+        return [{
+          ...value,
+          id: Number.isFinite(value.id) ? value.id! : Date.now() + index,
+          date: typeof value.date === 'string' ? value.date : new Date().toLocaleString(),
+          result: typeof value.result === 'string' ? value.result : '*',
+          reason: typeof value.reason === 'string' ? value.reason : 'unavailable',
+          moves: Number.isSafeInteger(value.moves) ? value.moves! : 0,
+          pgn: value.pgn,
+          variations: normalizeVariationTree(value.variations, value.movesUci ?? []),
+        } as SavedGame];
+      }
+    });
   } catch {
     return [];
   }
@@ -138,6 +194,25 @@ function saveSavedGames(games: SavedGame[]) {
   } catch {
     // storage unavailable
   }
+}
+
+function savedGameFingerprint(saved: SavedGame): string | null {
+  if (!saved.startFen || !saved.movesUci) return null;
+  return fingerprintForGame(saved.startFen, saved.movesUci);
+}
+
+function hasValidSavedReport(saved: SavedGame): boolean {
+  const report = saved.report;
+  const fingerprint = savedGameFingerprint(saved);
+  return Boolean(
+    report &&
+      report.analysisStatus === 'complete' &&
+      report.analysisSchemaVersion === COACH_REPORT_SCHEMA_VERSION &&
+      report.engine === 'custom' &&
+      report.engineVersion === 'hey-bud-custom' &&
+      fingerprint &&
+      report.gameFingerprint === fingerprint,
+  );
 }
 
 function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
@@ -167,6 +242,10 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [savedGames, setSavedGames] = useState<SavedGame[]>(loadSavedGames);
+  const [activeReviewGame, setActiveReviewGame] = useState<SavedGame | null>(null);
+  const [activeLineId, setActiveLineId] = useState(MAINLINE_ID);
+  const [activeLineCursor, setActiveLineCursor] = useState(0);
+  const [returnReviewGame, setReturnReviewGame] = useState<SavedGame | null>(null);
   const [opponent, setOpponent] = useState<Opponent>('human');
   /**
    * The color the human controls when playing a bot. `engineColor` is always
@@ -186,6 +265,7 @@ export default function App() {
     null,
   );
   const [reportOpen, setReportOpen] = useState(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
 
   // Interactive training state
   const [exercises, setExercises] = useState<CoachingExercise[]>([]);
@@ -203,7 +283,7 @@ export default function App() {
   const [exploration, setExploration] = useState<ExplorationState | null>(null);
 
   const cancelAnalysisRef = useRef({ value: false });
-  const analyzedPgnRef = useRef<string | null>(null);
+  const analyzedGameKeyRef = useRef<string | null>(null);
   // Timer that snaps the board back to the exercise position after a wrong try.
   const exerciseResetTimerRef = useRef<number | null>(null);
   // Invalidates an in-flight attempt evaluation when the exercise changes.
@@ -218,42 +298,91 @@ export default function App() {
 
   useEffect(() => clearExerciseResetTimer, []);
 
-  // Coach: analyze the game automatically once it ends.
+  // Coach: analyze the active completed game, reusing only a compatible cache.
   useEffect(() => {
-    if (!game.result) return;
+    if (!game.result || game.plyCount === 0) return;
     const pgn = game.getPgn();
-    if (!pgn || analyzedPgnRef.current === pgn) return;
-    analyzedPgnRef.current = pgn;
-    cancelAnalysisRef.current.value = false;
+    if (!pgn) return;
+    const source = activeReviewGame ?? {
+      id: 0,
+      date: '',
+      result: '',
+      reason: '',
+      moves: game.history.moves.length,
+      pgn,
+      startFen: game.history.baseFen,
+      movesUci: game.history.moves,
+      variations: createVariationTree(game.history.moves),
+    } satisfies SavedGame;
+    const sourceFingerprint = savedGameFingerprint(source) ?? fingerprintForGame(game.history.baseFen, game.history.moves);
+    const analysisKey = `${source.id}:${sourceFingerprint}`;
+    if (hasValidSavedReport(source)) {
+      setReport(source.report ?? null);
+      setAnalysisError(null);
+      setAnalysisProgress(null);
+      return;
+    }
+    if (analyzedGameKeyRef.current === analysisKey) return;
+    analyzedGameKeyRef.current = analysisKey;
+    const cancelled = { value: false };
+    cancelAnalysisRef.current = cancelled;
     setReport(null);
-    setReportOpen(false);
-    const cancelled = cancelAnalysisRef.current;
+    setAnalysisError(null);
     analyzeGame(
       game.positions,
       game.sanHistory,
       (done, total) => setAnalysisProgress({ done, total }),
       cancelled,
+      undefined,
+      game.history,
     )
       .then((r) => {
         if (cancelled.value) return;
-        setReport(r);
         setAnalysisProgress(null);
-        if (r && !game.isReviewing) {
+        if (!r) {
+          setAnalysisError('Coach could not complete this report. Retry from History.');
+          return;
+        }
+        const completeReport: GameReport = {
+          ...r,
+          gameFingerprint: sourceFingerprint,
+          analysisSchemaVersion: COACH_REPORT_SCHEMA_VERSION,
+        };
+        setReport(completeReport);
+        setActiveReviewGame((current) => current ? { ...current, report: completeReport } : current);
+        setSavedGames((games) => {
+          const next = games.map((saved) => saved.id === source.id ? { ...saved, report: completeReport } : saved);
+          saveSavedGames(next);
+          return next;
+        });
+        if (!game.isReviewing && !activeReviewGame) {
           setShowResultModal(false);
           setReportOpen(true);
         }
       })
-      .catch(() => setAnalysisProgress(null));
-  }, [game.result, game.getPgn, game.positions, game.sanHistory]); // eslint-disable-line react-hooks/exhaustive-deps
+      .catch(() => {
+        if (!cancelled.value) {
+          setAnalysisProgress(null);
+          setAnalysisError('Coach could not complete this report. Retry from History.');
+        }
+      });
+    return () => {
+      cancelled.value = true;
+    };
+  }, [activeReviewGame, game.result, game.getPgn, game.positions, game.sanHistory, game.history, game.plyCount]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Reset coach + exploration state whenever a fresh game starts.
   useEffect(() => {
     if (!game.result && game.plyCount === 0) {
       cancelAnalysisRef.current.value = true;
-      analyzedPgnRef.current = null;
+      analyzedGameKeyRef.current = null;
       setReport(null);
+      setActiveReviewGame(null);
       setAnalysisProgress(null);
+      setAnalysisError(null);
       setReportOpen(false);
+      setActiveLineId(MAINLINE_ID);
+      setActiveLineCursor(0);
       clearExerciseResetTimer();
       setExercises([]);
       setCurrentExerciseIndex(null);
@@ -291,6 +420,15 @@ export default function App() {
       : null;
   const isTrainingActive = currentExercise !== null;
   const isExploring = exploration !== null;
+  const reviewTree: VariationTree | null = activeReviewGame
+    ? activeReviewGame.variations ?? createVariationTree(activeReviewGame.movesUci ?? [])
+    : null;
+  const persistentReviewActive = Boolean(game.isReviewing && activeReviewGame && !isTrainingActive && !isExploring);
+  const variationTrainingActive = returnReviewGame !== null && !game.result && !isTrainingActive;
+  const reviewBaseFen = activeReviewGame?.startFen ?? game.positions[0];
+  const reviewLine = reviewTree ? buildLine(reviewBaseFen, reviewTree, activeLineId) : null;
+  const reviewCursor = activeLineId === MAINLINE_ID ? game.effectivePly : activeLineCursor;
+  const reviewSanHistory = persistentReviewActive && reviewLine ? reviewLine.sans : game.sanHistory;
   /**
    * In a bot game the engine controls `engineColor` — always the opposite of
    * `humanColor`. In human-vs-human there is no engine seat; `sideFor` below
@@ -304,7 +442,7 @@ export default function App() {
     botLevel !== null &&
     game.turn === engineColor &&
     !game.result &&
-    !game.isReviewing &&
+    (!game.isReviewing || variationTrainingActive) &&
     !isExploring;
 
   useEffect(() => saveSettings(settings), [settings]);
@@ -352,7 +490,7 @@ export default function App() {
   const historyRef = useRef(game.history);
   historyRef.current = game.history;
   useEffect(() => {
-    if (botLevel === null || engineColor === null || game.result || game.isReviewing) return;
+    if (botLevel === null || engineColor === null || game.result || (game.isReviewing && !variationTrainingActive)) return;
     if (game.turn !== engineColor) return;
 
     const requestFen = game.fen;
@@ -485,7 +623,7 @@ export default function App() {
       controller.abort();
       botWorker.dispose();
     };
-  }, [botLevel, engineColor, game.fen, game.turn, game.result, game.isReviewing]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [botLevel, engineColor, game.fen, game.turn, game.result, game.isReviewing, variationTrainingActive]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const bottomColor: Color = orientation === 'white' ? 'w' : 'b';
   const topColor: Color = bottomColor === 'w' ? 'b' : 'w';
@@ -499,8 +637,8 @@ export default function App() {
   const bottomName = nameFor(bottomColor);
 
   const viewedPlyAnalysis =
-    report && game.isReviewing && !isExploring && game.effectivePly >= 1
-      ? report.plies[game.effectivePly - 1] ?? null
+    report && persistentReviewActive && activeLineId === MAINLINE_ID && reviewCursor >= 1
+      ? report.plies[reviewCursor - 1] ?? null
       : null;
 
   // (currentExercise / isTrainingActive / isExploring are declared above,
@@ -521,6 +659,8 @@ export default function App() {
       ? exerciseFen
       : isExploring && exploration
         ? exploration.fen
+        : persistentReviewActive && reviewLine
+          ? reviewLine.fens[Math.min(reviewCursor, reviewLine.fens.length - 1)]
         : game.viewFen;
 
   // Side to move on the displayed board.
@@ -539,8 +679,15 @@ export default function App() {
         return game.turn;
       }
     }
+    if (persistentReviewActive) {
+      try {
+        return new Chess(displayFen).turn();
+      } catch {
+        return game.turn;
+      }
+    }
     return game.turn;
-  }, [isTrainingActive, exerciseFen, isExploring, exploration, game.turn]);
+  }, [isTrainingActive, exerciseFen, isExploring, exploration, persistentReviewActive, displayFen, game.turn]);
 
   // The board is interactive on the human's turn, or in training mode while the
   // current exercise still accepts an attempt (not evaluating / not snapping back).
@@ -554,6 +701,8 @@ export default function App() {
       exerciseAttemptCount < MAX_ATTEMPTS
     : isExploring
       ? !pendingPromotion
+      : persistentReviewActive
+        ? !pendingPromotion
       : !game.isReviewing &&
       !game.result &&
       !pendingPromotion &&
@@ -604,17 +753,27 @@ export default function App() {
       for (const m of movesForSquare(exploration.fen, selected)) {
         map.set(m.to, Boolean(m.captured));
       }
+    } else if (persistentReviewActive && reviewTree && reviewLine) {
+      for (const move of legalMovesAt(reviewBaseFen, reviewTree, activeLineId, reviewCursor, selected)) {
+        map.set(move.to, Boolean(move.captured));
+      }
     } else {
       for (const move of game.movesFor(selected)) {
         map.set(move.to, Boolean(move.captured));
       }
     }
     return map;
-  }, [selected, interactive, settings.showLegalMoves, isTrainingActive, exerciseFen, isExploring, exploration, game.movesFor, game.fen]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selected, interactive, settings.showLegalMoves, isTrainingActive, exerciseFen, isExploring, exploration, persistentReviewActive, reviewTree, reviewLine, reviewBaseFen, activeLineId, reviewCursor, game.movesFor, game.fen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const squareStyles = useMemo(() => {
     const styles: Record<string, React.CSSProperties> = {};
-    const lastM = isTrainingActive ? exerciseLastMove : isExploring ? exploration?.lastMove : game.viewMove;
+    const lastM = isTrainingActive
+      ? exerciseLastMove
+      : isExploring
+        ? exploration?.lastMove
+        : persistentReviewActive && reviewLine && reviewCursor > 0
+          ? reviewLine.moves[reviewCursor - 1]
+          : game.viewMove;
     if (lastM) {
       styles[lastM.from] = LAST_MOVE_STYLE;
       styles[lastM.to] = LAST_MOVE_STYLE;
@@ -627,7 +786,7 @@ export default function App() {
     }
     if (checkSquare) styles[checkSquare] = CHECK_STYLE;
     return styles;
-  }, [isTrainingActive, exerciseLastMove, isExploring, exploration, game.viewMove, selected, legalTargets, checkSquare]);
+  }, [isTrainingActive, exerciseLastMove, isExploring, exploration, persistentReviewActive, reviewLine, reviewCursor, game.viewMove, selected, legalTargets, checkSquare]);
 
   const coachArrows = useMemo(() => {
     // Exploration is a move sandbox, not a coached review — never draw arrows.
@@ -696,8 +855,14 @@ export default function App() {
       reason: game.result.reason,
       moves: game.plyCount,
       pgn,
+      startFen: game.history.baseFen,
+      movesUci: game.history.moves,
+      variations: createVariationTree(game.history.moves),
       report: report ?? undefined,
     };
+    setActiveReviewGame(entry);
+    setActiveLineId(MAINLINE_ID);
+    setActiveLineCursor(0);
     setSavedGames((prev) => {
       const next = [entry, ...prev].slice(0, 20);
       saveSavedGames(next);
@@ -710,8 +875,9 @@ export default function App() {
     if (!report || !game.result) return;
     const pgn = game.getPgn();
     setSavedGames((prev) => {
-      const next = prev.map((g) => (g.pgn === pgn ? { ...g, report } : g));
+    const next = prev.map((g) => (g.pgn === pgn ? { ...g, report } : g));
       saveSavedGames(next);
+    setActiveReviewGame((current) => current?.pgn === pgn ? { ...current, report } : current);
       return next;
     });
   }, [report, game.result, game.getPgn]);
@@ -724,21 +890,34 @@ export default function App() {
       if (isTrainingActive || isExploring) return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        game.step(-1);
+        if (persistentReviewActive && activeLineId !== MAINLINE_ID) {
+          setActiveLineCursor((cursor) => Math.max(0, cursor - 1));
+        } else {
+          game.step(-1);
+        }
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        game.step(1);
+        if (persistentReviewActive && activeLineId !== MAINLINE_ID && reviewLine) {
+          setActiveLineCursor((cursor) => Math.min(reviewLine.moves.length, cursor + 1));
+        } else {
+          game.step(1);
+        }
       } else if (e.key === 'Home') {
         e.preventDefault();
-        game.goToPly(0);
+        if (persistentReviewActive && activeLineId !== MAINLINE_ID) setActiveLineCursor(0);
+        else game.goToPly(0);
       } else if (e.key === 'End') {
         e.preventDefault();
-        game.goToLive();
+        if (persistentReviewActive && activeLineId !== MAINLINE_ID && reviewLine) {
+          setActiveLineCursor(reviewLine.moves.length);
+        } else {
+          game.goToLive();
+        }
       }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [game.step, game.goToPly, game.goToLive, isTrainingActive, isExploring]);
+  }, [game.step, game.goToPly, game.goToLive, isTrainingActive, isExploring, persistentReviewActive, activeLineId, reviewLine]);
 
   function resetExerciseAttemptState() {
     setExerciseAttemptCount(0);
@@ -771,6 +950,78 @@ export default function App() {
     setCurrentExerciseIndex(null);
     setExerciseFen(null);
     setExerciseLastMove(null);
+  }
+
+  function selectReviewLine(lineId: string) {
+    if (!reviewTree) return;
+    const nextLine = buildLine(reviewBaseFen, reviewTree, lineId);
+    setActiveLineId(lineId);
+    setActiveLineCursor(nextLine.moves.length);
+    game.goToPly(0);
+    setSelected(null);
+    setPendingPromotion(null);
+  }
+
+  function goToReviewPly(ply: number) {
+    if (activeLineId === MAINLINE_ID) {
+      game.goToPly(ply);
+      return;
+    }
+    setActiveLineCursor(Math.max(0, Math.min(ply, reviewLine?.moves.length ?? 0)));
+  }
+
+  function continueAgainstBotFromReview() {
+    if (!activeReviewGame || !reviewTree || !reviewLine) return;
+    const board = positionForLine(reviewBaseFen, reviewTree, activeLineId, reviewCursor);
+    const pgnBoard = new Chess(reviewBaseFen);
+    pgnBoard.header('SetUp', '1');
+    pgnBoard.header('FEN', reviewBaseFen);
+    for (const move of reviewLine.moves.slice(0, reviewCursor)) {
+      pgnBoard.move({ from: move.from, to: move.to, promotion: move.promotion });
+    }
+    const source = activeReviewGame;
+    const chosenBot = botLevel ?? 8;
+    setReturnReviewGame(source);
+    setActiveReviewGame(null);
+    setActiveLineId(MAINLINE_ID);
+    setActiveLineCursor(0);
+    setReportOpen(false);
+    setShowResultModal(false);
+    setOpponent(chosenBot);
+    setHumanColor(board.turn());
+    setOrientation(board.turn() === 'w' ? 'white' : 'black');
+    gameIdRef.current += 1;
+    invalidateBotRequest();
+    game.loadGame(pgnBoard.pgn());
+    game.goToLive();
+  }
+
+  function playCoachBestAsVariation() {
+    if (!persistentReviewActive || activeLineId !== MAINLINE_ID || !viewedPlyAnalysis || !reviewTree) return;
+    const branchPly = Math.max(0, reviewCursor - 1);
+    const result = appendVariationMove(
+      reviewBaseFen,
+      reviewTree,
+      MAINLINE_ID,
+      branchPly,
+      {
+        from: viewedPlyAnalysis.bestFrom as Square,
+        to: viewedPlyAnalysis.bestTo as Square,
+      },
+    );
+    if (!result) return;
+    persistVariationTree(result.tree);
+    setActiveLineId(result.lineId);
+    setActiveLineCursor(result.cursor);
+    game.goToPly(0);
+    setSelected(null);
+  }
+
+  function returnToReview() {
+    const source = returnReviewGame;
+    if (!source) return;
+    setReturnReviewGame(null);
+    applyLoadedGame(source);
   }
 
   /** Branches a disposable sandbox from the currently reviewed position. */
@@ -887,6 +1138,47 @@ export default function App() {
     }
   }
 
+  function persistVariationTree(nextTree: VariationTree) {
+    setActiveReviewGame((current) => {
+      if (!current) return current;
+      const next = { ...current, variations: nextTree };
+      setSavedGames((games) => {
+        const updated = games.map((saved) => saved.id === next.id ? next : saved);
+        saveSavedGames(updated);
+        return updated;
+      });
+      return next;
+    });
+  }
+
+  function applyPersistentReviewMove(from: Square, to: Square, promotion?: PieceSymbol): boolean {
+    if (!persistentReviewActive || !reviewTree) return false;
+    const board = positionForLine(reviewBaseFen, reviewTree, activeLineId, reviewCursor);
+    let move: ReturnType<Chess['move']>;
+    try {
+      move = board.move({ from, to, promotion });
+    } catch {
+      return false;
+    }
+    const result = appendVariationMove(
+      reviewBaseFen,
+      reviewTree,
+      activeLineId,
+      reviewCursor,
+      toUciMove(move),
+    );
+    if (!result) return false;
+    persistVariationTree(result.tree);
+    setActiveLineId(result.lineId);
+    setActiveLineCursor(result.cursor);
+    game.goToPly(0);
+    setSelected(null);
+    if (board.isCheckmate() || board.isDraw()) playSound('gameend', settings.muted);
+    else if (board.isCheck()) playSound('check', settings.muted);
+    else playSound(move.captured ? 'capture' : 'move', settings.muted);
+    return true;
+  }
+
   function tryMove(from: Square, to: Square): boolean {
     if (isTrainingActive) {
       if (!exerciseFen) return false;
@@ -914,6 +1206,14 @@ export default function App() {
       if (next === before) return false; // illegal — piece snaps back
       applySandboxMove(from, to);
       return true;
+    }
+
+    if (persistentReviewActive) {
+      if (isPromotionAt(reviewBaseFen, reviewTree!, activeLineId, reviewCursor, from, to)) {
+        setPendingPromotion({ from, to });
+        return false;
+      }
+      return applyPersistentReviewMove(from, to);
     }
 
     if (game.isPromotion(from, to)) {
@@ -1038,6 +1338,9 @@ export default function App() {
    * alone to preserve the existing 2P experience.
    */
   function startNewGame(minutes?: number | null, bot: Opponent = opponent) {
+    cancelAnalysisRef.current.value = true;
+    setReturnReviewGame(null);
+    setActiveReviewGame(null);
     if (typeof bot === 'number') {
       const color = resolvePlayAs(playAsChoice);
       setHumanColor(color);
@@ -1097,15 +1400,46 @@ export default function App() {
     }
   }
 
+  function handleReviewCoach(saved: SavedGame) {
+    handleLoadGame(saved);
+  }
+
+  function retryCoachAnalysis() {
+    cancelAnalysisRef.current.value = true;
+    analyzedGameKeyRef.current = null;
+    setAnalysisError(null);
+    setReport(null);
+    setActiveReviewGame((current) => current ? { ...current, report: undefined } : current);
+  }
+
   /** Load a saved PGN into a fresh context, invalidating any pending engine request. */
   function applyLoadedGame(saved: SavedGame) {
+    cancelAnalysisRef.current.value = true;
     gameIdRef.current += 1;
     invalidateBotRequest();
-    game.loadGame(saved.pgn, resultFromSaved(saved));
-    analyzedPgnRef.current = saved.pgn;
-    setReport(saved.report ?? null);
+    try {
+      game.loadGame(saved.pgn, resultFromSaved(saved));
+    } catch {
+      setAnalysisError('This historical game could not be reconstructed from its saved PGN.');
+      return;
+    }
+    savedPgnRef.current = saved.pgn;
+    const normalized: SavedGame = {
+      ...saved,
+      startFen: saved.startFen ?? new Chess().fen(),
+      movesUci: saved.movesUci ?? [],
+      variations: normalizeVariationTree(saved.variations, saved.movesUci ?? []),
+    };
+    setActiveReviewGame(normalized);
+    setReturnReviewGame(null);
+    analyzedGameKeyRef.current = null;
+    setReport(hasValidSavedReport(normalized) ? normalized.report ?? null : null);
+    setAnalysisError(null);
     setAnalysisProgress(null);
-    setReportOpen(false);
+    setReportOpen(Boolean(hasValidSavedReport(normalized)));
+    setActiveLineId(MAINLINE_ID);
+    setActiveLineCursor(0);
+    setExploration(null);
     setSelected(null);
   }
 
@@ -1155,8 +1489,8 @@ export default function App() {
     ? trainingStatus
     : isExploring && explorationStatus
       ? explorationStatus
-      : game.isReviewing
-      ? `Reviewing move ${game.effectivePly} of ${game.plyCount}`
+      : persistentReviewActive
+      ? `Reviewing ${activeLineId === MAINLINE_ID ? 'mainline' : 'variation'} move ${reviewCursor} of ${reviewLine?.moves.length ?? 0}`
       : game.result
         ? game.result.winner === null
           ? `Draw — ${game.result.reason}`
@@ -1262,7 +1596,7 @@ export default function App() {
               Analyzing {analysisProgress.done}/{analysisProgress.total}
             </span>
           )}
-          {game.isReviewing && !isExploring && (
+          {persistentReviewActive && !isExploring && (
             <button className='review-chip' onClick={game.goToLive}>
               Live
             </button>
@@ -1301,14 +1635,38 @@ export default function App() {
           )}
         </div>
         <MoveList
-          sanHistory={game.sanHistory}
-          effectivePly={game.effectivePly}
-          onGoToPly={game.goToPly}
-          plies={isTrainingActive ? undefined : report?.plies}
+          sanHistory={reviewSanHistory}
+          effectivePly={persistentReviewActive ? reviewCursor : game.effectivePly}
+          onGoToPly={goToReviewPly}
+          plies={isTrainingActive || activeLineId !== MAINLINE_ID ? undefined : report?.plies}
         />
-        {((game.isReviewing && report) || isTrainingActive) && !isExploring && (
+        {persistentReviewActive && reviewTree && (
+          <div className='chips-row variation-lines' aria-label='Review lines'>
+            <span className='chips-label'>Line</span>
+            <button
+              className={`chip ${activeLineId === MAINLINE_ID ? 'chip-active' : ''}`}
+              onClick={() => selectReviewLine(MAINLINE_ID)}
+            >
+              Mainline
+            </button>
+            {Object.values(reviewTree.variations).map((line) => (
+              <button
+                key={line.id}
+                className={`chip ${activeLineId === line.id ? 'chip-active' : ''}`}
+                onClick={() => selectReviewLine(line.id)}
+                title={`Branch from ${line.parentLineId === MAINLINE_ID ? 'mainline' : 'variation'} move ${line.parentPly}`}
+              >
+                {line.name ?? `Variation ${line.id.slice(-4)}`}
+              </button>
+            ))}
+            <button className='chip chip-wide' onClick={continueAgainstBotFromReview}>
+              Continue vs {botName ?? 'Maximus'}
+            </button>
+          </div>
+        )}
+        {((persistentReviewActive && (report || analysisProgress || analysisError)) || isTrainingActive) && !isExploring && (
           <CoachPanel
-            effectivePly={game.effectivePly}
+            effectivePly={persistentReviewActive ? reviewCursor : game.effectivePly}
             plyAnalysis={viewedPlyAnalysis}
             analyzing={analysisProgress !== null}
             exercise={currentExercise}
@@ -1320,6 +1678,9 @@ export default function App() {
             onPrevExercise={() => startExercise((currentExerciseIndex ?? 0) - 1)}
             onNextExercise={() => startExercise((currentExerciseIndex ?? 0) + 1)}
             onExitExercise={exitTraining}
+            analysisError={analysisError}
+            onRetryAnalysis={retryCoachAnalysis}
+            onPlayBest={playCoachBestAsVariation}
           />
         )}
         {isExploring && exploration && (
@@ -1329,7 +1690,7 @@ export default function App() {
             onExit={exitExploration}
           />
         )}
-        {game.isReviewing && !isTrainingActive && !isExploring && (
+        {persistentReviewActive && !isTrainingActive && !isExploring && (
           <div className='chips-row' aria-label='Explore position'>
             <span className='chips-label'>Review</span>
             <button className='chip chip-wide' onClick={enterExploration} title='Experiment with this position without changing the game'>
@@ -1395,6 +1756,11 @@ export default function App() {
           </div>
         )}
         <div className='controls'>
+          {returnReviewGame && (
+            <button className='btn btn-secondary btn-wide' onClick={returnToReview}>
+              Return to review
+            </button>
+          )}
           <button className='btn btn-primary' onClick={requestNewGame}>
             New Game
           </button>
@@ -1435,7 +1801,9 @@ export default function App() {
             History ({savedGames.length})
           </button>
         </div>
-        {historyOpen && <HistoryPanel games={savedGames} onLoad={handleLoadGame} />}
+        {historyOpen && (
+          <HistoryPanel games={savedGames} onLoad={handleLoadGame} onReviewCoach={handleReviewCoach} />
+        )}
       </aside>
 
       {pendingPromotion && (

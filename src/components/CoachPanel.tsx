@@ -17,6 +17,9 @@ type CoachPanelProps = {
   onPrevExercise?: () => void;
   onNextExercise?: () => void;
   onExitExercise?: () => void;
+  analysisError?: string | null;
+  onRetryAnalysis?: () => void;
+  onPlayBest?: () => void;
 };
 
 export function CoachPanel({
@@ -32,6 +35,9 @@ export function CoachPanel({
   onPrevExercise,
   onNextExercise,
   onExitExercise,
+  analysisError,
+  onRetryAnalysis,
+  onPlayBest,
 }: CoachPanelProps) {
   // If in interactive exercise mode:
   if (exercise) {
@@ -144,6 +150,14 @@ export function CoachPanel({
           Step through the game with the arrows (←/→) to see what the coach thinks of each move.
         </div>
       )}
+      {!analyzing && analysisError && (
+        <div className='coach-text coach-feedback-mistake'>
+          {analysisError}{' '}
+          {onRetryAnalysis && (
+            <button className='link-btn' onClick={onRetryAnalysis}>Retry</button>
+          )}
+        </div>
+      )}
       {!analyzing && plyAnalysis && (
         <div className='coach-text'>
           <span
@@ -156,6 +170,9 @@ export function CoachPanel({
           {plyAnalysis.grade !== 'best' && plyAnalysis.grade !== 'brilliant' && (
             <div className='coach-best'>
               Engine prefers <strong>{plyAnalysis.bestSan}</strong>
+              {onPlayBest && plyAnalysis.bestFrom && plyAnalysis.bestTo && (
+                <button className='link-btn' onClick={onPlayBest}>Play as variation</button>
+              )}
             </div>
           )}
         </div>

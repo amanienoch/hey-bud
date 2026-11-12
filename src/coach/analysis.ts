@@ -2,6 +2,7 @@ import { Chess } from 'chess.js';
 import { gradeFor, accuracyFromMoves, gradeCounts, type Grade } from './grades';
 import { commentFor } from './commentary';
 import { detectOpening } from './openings';
+import type { PositionInput } from '../game/core';
 import {
   isAnalyzeWorkerResponse,
   nextRequestId,
@@ -20,6 +21,12 @@ export type PlyAnalysis = {
   bestTo: string;
   comment: string;
   isMoverWhite: boolean;
+  /** The position before the move, used to connect Coach feedback to review. */
+  fenBefore?: string;
+  playedFrom?: string;
+  playedTo?: string;
+  playedPromotion?: string;
+  scoreAvailable?: boolean;
 };
 
 export type GameReport = {
@@ -27,6 +34,12 @@ export type GameReport = {
   accuracy: { w: number; b: number };
   counts: { w: Record<Grade, number>; b: Record<Grade, number> };
   opening: string | null;
+  analysisStatus?: 'complete';
+  analysisSchemaVersion?: number;
+  engine?: 'custom';
+  engineVersion?: string;
+  gameFingerprint?: string;
+  createdAt?: number;
 };
 
 export type AnalyzeResponse = WorkerAnalyzeResponse;
@@ -58,6 +71,7 @@ export function requestAnalysis(
   engine: Worker,
   fen: string,
   maxTimeMs: number,
+  history?: PositionInput,
 ): Promise<AnalyzeResponse | null> {
   return new Promise((resolve) => {
     const request: AnalyzeRequest = {
@@ -66,6 +80,7 @@ export function requestAnalysis(
       gameId: 0,
       fen,
       maxTimeMs,
+      ...(history ? { history } : {}),
     };
     let settled = false;
     const finish = (response: AnalyzeResponse | null) => {
@@ -124,6 +139,7 @@ export async function analyzeGame(
   // Optional per-position engine budget override (test seam); production
   // analysis always uses the default.
   maxTimeMs: number = ANALYZE_PLY_MS,
+  positionHistory?: PositionInput,
 ): Promise<GameReport | null> {
   const engine = getWorker();
   if (!engine) return null;
@@ -135,19 +151,37 @@ export async function analyzeGame(
   for (let ply = 0; ply < total; ply++) {
     if (cancelled.value) return null;
     const fen = fens[ply];
-    const response = await requestAnalysis(engine, fen, maxTimeMs);
+    const response = await requestAnalysis(
+      engine,
+      fen,
+      maxTimeMs,
+      positionHistory
+        ? { baseFen: positionHistory.baseFen, moves: positionHistory.moves.slice(0, ply) }
+        : undefined,
+    );
     if (cancelled.value) return null;
     if (!response) return null;
 
     const game = new Chess(fen);
     const played = sanHistory[ply];
-    const moverColor = ply % 2 === 0 ? 'w' : 'b';
-    const bestScore = response.best ? response.moves[0]?.score ?? 0 : 0;
-    const playedEntry =
-      response.moves.find((m) => m.san === played) ?? response.moves[response.moves.length - 1];
-    const playedScore = playedEntry?.score ?? bestScore;
+    const moverColor = game.turn();
+    const playedMove = game.moves({ verbose: true }).find((m) => m.san === played);
+    const bestMove = response.best
+      ? response.moves.find((m) => m.from === response.best?.from && m.to === response.best?.to)
+      : undefined;
+    const bestScore = bestMove?.score ?? response.moves[0]?.score ?? 0;
+    const playedEntry = playedMove
+      ? response.moves.find(
+          (m) =>
+            m.from === playedMove.from &&
+            m.to === playedMove.to &&
+            (m.promotion ?? undefined) === (playedMove.promotion ?? undefined),
+        )
+      : undefined;
+    const scoreAvailable = Boolean(playedEntry && Number.isFinite(playedEntry.score));
+    const playedScore = scoreAvailable ? playedEntry!.score : bestScore;
     const cpl =
-      Number.isFinite(bestScore) && Number.isFinite(playedScore)
+      scoreAvailable && Number.isFinite(bestScore) && Number.isFinite(playedScore)
         ? Math.max(0, bestScore - playedScore)
         : 0;
 
@@ -158,8 +192,6 @@ export async function analyzeGame(
     // mover, the mate was unavoidable regardless of the move played.
     const allowedMate = playedScore <= -90000 && bestScore > -90000;
 
-    const mover = new Chess(fen);
-    const playedMove = mover.moves({ verbose: true }).find((m) => m.san === played);
     const earlyQueen = playedMove?.piece === 'q' && ply < 12;
 
     // Brilliant: the played move is essentially the engine's best move AND
@@ -167,14 +199,21 @@ export async function analyzeGame(
     // opponent's best reply, found by analyzing the position AFTER the played
     // move — while the evaluation stays non-negative for the mover.
     let grade = gradeFor(cpl);
-    if (cpl <= 10 && response.best && playedScore >= 0 && ply + 1 < fens.length) {
+    if (scoreAvailable && cpl <= 10 && response.best && playedScore >= 0 && ply + 1 < fens.length) {
       const after = new Chess(fens[ply + 1]);
       const capturedByPlayed = playedMove?.captured ? PIECE_MATERIAL[playedMove.captured] ?? 0 : 0;
       const riskyCapture = after
         .moves({ verbose: true })
         .some((m) => m.captured && (PIECE_MATERIAL[m.captured] ?? 0) - capturedByPlayed >= 150);
       if (riskyCapture) {
-        const reply = await requestAnalysis(engine, fens[ply + 1], maxTimeMs);
+        const reply = await requestAnalysis(
+          engine,
+          fens[ply + 1],
+          maxTimeMs,
+          positionHistory
+            ? { baseFen: positionHistory.baseFen, moves: positionHistory.moves.slice(0, ply + 1) }
+            : undefined,
+        );
         const replySan = reply?.moves[0]?.san;
         const replyMove = replySan
           ? after.moves({ verbose: true }).find((m) => m.san === replySan)
@@ -203,13 +242,18 @@ export async function analyzeGame(
         cpl,
         piece: playedMove?.piece ?? null,
         isCapture: Boolean(playedMove?.captured),
-        gaveCheck: mover.isCheck(),
+        gaveCheck: game.isCheck(),
         missedMate,
         allowedMate,
         earlyQueen,
         moverName: moverColor === 'w' ? 'White' : 'Black',
       }),
       isMoverWhite: moverColor === 'w',
+      fenBefore: fen,
+      playedFrom: playedMove?.from,
+      playedTo: playedMove?.to,
+      playedPromotion: playedMove?.promotion,
+      scoreAvailable,
     });
 
     onProgress(ply + 1, total);
@@ -229,5 +273,10 @@ export async function analyzeGame(
       b: gradeCounts(plies.filter((p) => !p.isMoverWhite).map((p) => p.grade)),
     },
     opening: detectOpening(sanHistory),
+    analysisStatus: 'complete',
+    analysisSchemaVersion: 1,
+    engine: 'custom',
+    engineVersion: 'hey-bud-custom',
+    createdAt: Date.now(),
   };
 }

@@ -192,6 +192,7 @@ export function useChessGame() {
           check: gameRef.current.isCheck(),
           mate: gameRef.current.isCheckmate(),
         });
+        setViewPly(null);
         setFen(gameRef.current.fen());
         return move;
       } catch {

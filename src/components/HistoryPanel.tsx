@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import type { GameReport } from '../coach/analysis';
+import type { UciMove } from '../game/core';
+import type { VariationTree } from '../variations';
 
 export type SavedGame = {
   id: number;
@@ -8,15 +10,19 @@ export type SavedGame = {
   reason: string;
   moves: number;
   pgn: string;
+  startFen?: string;
+  movesUci?: UciMove[];
+  variations?: VariationTree;
   report?: GameReport;
 };
 
 type HistoryPanelProps = {
   games: SavedGame[];
   onLoad: (game: SavedGame) => void;
+  onReviewCoach: (game: SavedGame) => void;
 };
 
-export function HistoryPanel({ games, onLoad }: HistoryPanelProps) {
+export function HistoryPanel({ games, onLoad, onReviewCoach }: HistoryPanelProps) {
   const [copiedId, setCopiedId] = useState<number | null>(null);
 
   async function copyPgn(game: SavedGame) {
@@ -49,6 +55,9 @@ export function HistoryPanel({ games, onLoad }: HistoryPanelProps) {
             </button>
             <button className='link-btn' onClick={() => onLoad(game)}>
               Load
+            </button>
+            <button className='link-btn' onClick={() => onReviewCoach(game)}>
+              {game.report?.analysisStatus === 'complete' ? 'Open Coach' : 'Review with Coach'}
             </button>
           </span>
         </div>
