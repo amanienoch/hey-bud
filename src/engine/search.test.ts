@@ -14,9 +14,76 @@ import {
   MATE_SCORE,
   MAX_QUIESCENCE_PLY,
   MODIFIED_CONFIG,
+  MoveOrderingTables,
+  PIECE_VALUES,
+  analyzePosition,
   playSearch,
   searchFixedDepth,
+  type SearchStats,
 } from './search';
+
+describe('evaluation model', () => {
+  it('remains finite and flips with the side to move', () => {
+    const whiteToMove = new Chess('r3k2r/ppp2ppp/2n5/3pp3/8/2N2N2/PPPPPPPP/R1BQKB1R w KQkq - 0 1');
+    const blackToMove = new Chess('r3k2r/ppp2ppp/2n5/3pp3/8/2N2N2/PPPPPPPP/R1BQKB1R b KQkq - 0 1');
+    const whiteScore = evaluate(whiteToMove);
+    const blackScore = evaluate(blackToMove);
+
+    expect(Number.isFinite(whiteScore)).toBe(true);
+    expect(Number.isFinite(blackScore)).toBe(true);
+    expect(whiteScore).toBe(-blackScore);
+  });
+
+  it('rewards a passed pawn and bishop pair structure', () => {
+    const passedPawn = new Chess('7k/8/8/8/4P3/8/8/K7 w - - 0 1');
+    const blockedPawn = new Chess('7k/8/8/4p3/4P3/8/8/K7 w - - 0 1');
+    const bishopPair = new Chess('7k/8/8/8/8/8/2BB4/K7 w - - 0 1');
+    const singleBishop = new Chess('7k/8/8/8/8/8/2B5/K7 w - - 0 1');
+
+    expect(evaluate(passedPawn)).toBeGreaterThan(evaluate(blockedPawn));
+    expect(evaluate(bishopPair) - evaluate(singleBishop)).toBeGreaterThan(PIECE_VALUES.b);
+  });
+
+  it('rewards king support behind a passed pawn', () => {
+    const supported = new Chess('7k/8/8/8/4P3/4K3/8/8 w - - 0 1');
+    const distant = new Chess('7k/8/8/8/4P3/8/8/K7 w - - 0 1');
+    expect(evaluate(supported)).toBeGreaterThan(evaluate(distant));
+  });
+});
+
+describe('selective pruning', () => {
+  it('records null-move cutoffs without mutating the position', () => {
+    const game = new Chess('7k/8/8/8/8/8/4Q3/K7 w - - 0 1');
+    const before = game.fen();
+    const stats: SearchStats = { nodes: 0 };
+    const context = createContext({
+      stats,
+      ordering: 'mvv-lva',
+      orderingTables: new MoveOrderingTables(),
+    });
+
+    negamax(game, 3, -100000, 0, 1, context);
+
+    expect(stats.nullMoveCutoffs).toBeGreaterThan(0);
+    expect(game.fen()).toBe(before);
+  });
+
+  it('reduces late quiet moves and keeps the root position intact', () => {
+    const game = new Chess();
+    const before = game.fen();
+    const stats: SearchStats = { nodes: 0 };
+    const context = createContext({
+      stats,
+      ordering: 'mvv-lva',
+      orderingTables: new MoveOrderingTables(),
+    });
+
+    negamax(game, 3, -Infinity, Infinity, 0, context);
+
+    expect(stats.reducedMoves).toBeGreaterThan(0);
+    expect(game.fen()).toBe(before);
+  });
+});
 
 describe('TranspositionTable', () => {
   it('stores and retrieves entries by full FEN key', () => {
@@ -122,6 +189,23 @@ describe('hash move validation', () => {
     expect(ordered[0].to).toBe('e5');
     expect(ordered.length).toBe(moves.length);
   });
+
+  it('learns quiet cutoffs without outranking a transposition move', async () => {
+    const { MoveOrderingTables, orderMoves } = await import('./search');
+    const game = new Chess();
+    const moves = game.moves({ verbose: true });
+    const tables = new MoveOrderingTables();
+    const killer = moves.find((move) => move.from === 'd2' && move.to === 'd4')!;
+    tables.recordCutoff(killer, 0, 4);
+
+    const learned = orderMoves(moves, null, 'mvv-lva', { ply: 0, tables });
+    expect(learned[0].from).toBe('d2');
+    expect(learned[0].to).toBe('d4');
+
+    const withHash = orderMoves(moves, { from: 'e2', to: 'e4' }, 'mvv-lva', { ply: 0, tables });
+    expect(withHash[0].from).toBe('e2');
+    expect(withHash[0].to).toBe('e4');
+  });
 });
 
 describe('search correctness', () => {
@@ -166,6 +250,34 @@ describe('search correctness', () => {
 describe('search deadlines and completed iterations', () => {
   const tacticalFen = 'q3k3/8/8/8/8/8/8/R3K3 w - - 0 1';
 
+  it('applies the same hard deadline to analysis search', () => {
+    let tick = 0;
+    const result = analyzePosition(tacticalFen, 25, MODIFIED_CONFIG, {
+      now: () => tick++,
+      deadlineMs: 25,
+    });
+
+    expect(result.best).toBeNull();
+    expect(result.moves).toEqual([]);
+    expect(result.stats.depthReached).toBe(0);
+    expect(result.stats.elapsedMs).toBeGreaterThanOrEqual(25);
+  });
+
+  it('returns only a fully completed analysis iteration', () => {
+    let tick = 0;
+    const result = analyzePosition(tacticalFen, 200, MODIFIED_CONFIG, {
+      now: () => tick++,
+      deadlineMs: 200,
+    });
+
+    expect(result.best).not.toBeNull();
+    expect(result.moves.length).toBeGreaterThan(0);
+    expect(result.stats.depthReached).toBeGreaterThan(0);
+    expect(result.stats.depthReached).toBeLessThanOrEqual(3);
+    expect(result.moves[0]?.from).toBe(result.best?.from);
+    expect(result.moves[0]?.to).toBe(result.best?.to);
+  });
+
   it('aborts recursive search at an injected monotonic deadline', () => {
     let tick = 0;
     const result = playSearch(tacticalFen, 8, MODIFIED_CONFIG, {
@@ -185,7 +297,7 @@ describe('search deadlines and completed iterations', () => {
     const legalMoves = new Chess(tacticalFen).moves({ verbose: true });
     const result = playSearch(tacticalFen, 8, MODIFIED_CONFIG, {
       now: () => tick++,
-      deadlineMs: 80,
+      deadlineMs: 25,
     });
 
     expect(result).not.toBeNull();
@@ -336,14 +448,44 @@ describe('quiescence check handling', () => {
     expect(quiesce(promotion, -Infinity, Infinity, 1, promotionContext)).toBeGreaterThan(evaluate(promotion));
     expect(promotionContext.stats.nodes).toBeGreaterThan(1);
   });
+
+  it('searches forcing quiet checks outside check', () => {
+    const game = new Chess('4k3/8/8/8/8/8/8/3QK3 w - - 0 1');
+    const moves = game.moves({ verbose: true });
+    expect(game.isCheck()).toBe(false);
+    expect(moves.some((move) => move.san.endsWith('+'))).toBe(true);
+    expect(moves.every((move) => !move.captured)).toBe(true);
+
+    const originalFen = game.fen();
+    const context = createContext({ quiescenceDepth: 1 });
+    quiesce(game, -Infinity, Infinity, 1, context, moves);
+
+    expect(context.stats.nodes).toBeGreaterThan(1);
+    expect(game.fen()).toBe(originalFen);
+  });
 });
 
 describe('Maximus protection', () => {
-  it('level 8 stays depth 3, zero noise, zero blunder, 1800ms', async () => {
+  it('level 8 stays depth 4, zero noise, zero blunder, 1800ms', async () => {
     const { LEVELS, THINK_BUDGET_MS, QUIESCENCE_DEPTH } = await import('./search');
     expect(LEVELS.length).toBe(8);
-    expect(LEVELS[7]).toEqual([3, 0, 0]);
+    expect(LEVELS[7]).toEqual([4, 0, 0]);
     expect(THINK_BUDGET_MS).toBe(1800);
     expect(QUIESCENCE_DEPTH).toBe(1);
+  });
+
+  it('uses the tuned ceiling deterministically on a forced mate', async () => {
+    let tick = 0;
+    const mateInOne = 'r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 0 1';
+    const result = playSearch(mateInOne, 8, MODIFIED_CONFIG, {
+      now: () => tick++,
+      deadlineMs: 10000,
+    });
+
+    expect(result).not.toBeNull();
+    expect(result!.depthReached).toBe(4);
+    expect(result!.iterationCompleted).toBe(true);
+    expect(result!.from).toBe('f3');
+    expect(result!.to).toBe('f7');
   });
 });

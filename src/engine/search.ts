@@ -1,4 +1,4 @@
-import { Chess } from 'chess.js';
+import { Chess, type Move } from 'chess.js';
 import { THINK_BUDGET_MS } from './config';
 
 export { THINK_BUDGET_MS } from './config';
@@ -81,6 +81,16 @@ const PST_KING_MID = [
   20, 20, 0, 0, 0, 0, 20, 20,
   20, 30, 10, 0, 0, 10, 30, 20,
 ];
+const PST_KING_END = [
+  -50, -30, -20, -20, -20, -20, -30, -50,
+  -30, -10, 0, 0, 0, 0, -10, -30,
+  -20, 0, 10, 15, 15, 10, 0, -20,
+  -20, 0, 15, 20, 20, 15, 0, -20,
+  -20, 0, 15, 20, 20, 15, 0, -20,
+  -20, 0, 10, 15, 15, 10, 0, -20,
+  -30, -10, 0, 0, 0, 0, -10, -30,
+  -50, -30, -20, -20, -20, -20, -30, -50,
+];
 const PSTS: Record<string, number[]> = {
   p: PST_PAWN,
   n: PST_KNIGHT,
@@ -89,19 +99,260 @@ const PSTS: Record<string, number[]> = {
   q: PST_QUEEN,
   k: PST_KING_MID,
 };
+const PSTS_END: Record<string, number[]> = { ...PSTS, k: PST_KING_END };
+
+const TOTAL_PHASE = 24;
+const PHASE_WEIGHTS: Record<string, number> = { n: 1, b: 1, r: 2, q: 4 };
+const BISHOP_PAIR_BONUS = 30;
+const MOBILITY_WEIGHT = 2;
+const DOUBLED_PAWN_PENALTY = 15;
+const ISOLATED_PAWN_PENALTY = 12;
+const PASSED_PAWN_BONUS = [0, 8, 16, 28, 45, 70, 100, 0];
+const OPEN_ROOK_FILE_BONUS = 18;
+const SEMI_OPEN_ROOK_FILE_BONUS = 8;
+const KING_SHIELD_BONUS = 12;
+const KING_OPEN_FILE_PENALTY = 8;
+const ENDGAME_KING_ACTIVITY = 4;
+const ENDGAME_KING_SUPPORT = 6;
+const OPPOSITION_BONUS = 16;
+
+type EvaluationSquare = { type: string; color: 'w' | 'b' } | null;
+type EvaluationBoard = EvaluationSquare[][];
+
+function insideBoard(rank: number, file: number): boolean {
+  return rank >= 0 && rank < 8 && file >= 0 && file < 8;
+}
+
+function addSigned(score: { value: number }, color: 'w' | 'b', amount: number): void {
+  score.value += color === 'w' ? amount : -amount;
+}
+
+function findKing(board: EvaluationBoard, color: 'w' | 'b'): { rank: number; file: number } | null {
+  for (let rank = 0; rank < 8; rank++) {
+    for (let file = 0; file < 8; file++) {
+      if (board[rank][file]?.type === 'k' && board[rank][file]?.color === color) return { rank, file };
+    }
+  }
+  return null;
+}
+
+function isPassedPawn(board: EvaluationBoard, rank: number, file: number, color: 'w' | 'b'): boolean {
+  const enemy = color === 'w' ? 'b' : 'w';
+  const direction = color === 'w' ? -1 : 1;
+  for (let nextRank = rank + direction; nextRank >= 0 && nextRank < 8; nextRank += direction) {
+    for (let nextFile = Math.max(0, file - 1); nextFile <= Math.min(7, file + 1); nextFile++) {
+      if (board[nextRank][nextFile]?.type === 'p' && board[nextRank][nextFile]?.color === enemy) return false;
+    }
+  }
+  return true;
+}
+
+function mobilityFor(board: EvaluationBoard, color: 'w' | 'b'): number {
+  let mobility = 0;
+  const knightSteps = [
+    [-2, -1], [-2, 1], [-1, -2], [-1, 2],
+    [1, -2], [1, 2], [2, -1], [2, 1],
+  ];
+  const kingSteps = [
+    [-1, -1], [-1, 0], [-1, 1], [0, -1],
+    [0, 1], [1, -1], [1, 0], [1, 1],
+  ];
+  const rayDirections: Record<string, number[][]> = {
+    b: [[-1, -1], [-1, 1], [1, -1], [1, 1]],
+    r: [[-1, 0], [1, 0], [0, -1], [0, 1]],
+    q: [[-1, -1], [-1, 1], [1, -1], [1, 1], [-1, 0], [1, 0], [0, -1], [0, 1]],
+  };
+
+  for (let rank = 0; rank < 8; rank++) {
+    for (let file = 0; file < 8; file++) {
+      const piece = board[rank][file];
+      if (!piece || piece.color !== color) continue;
+      if (piece.type === 'p') {
+        const direction = color === 'w' ? -1 : 1;
+        const nextRank = rank + direction;
+        if (insideBoard(nextRank, file) && !board[nextRank][file]) mobility++;
+        for (const fileDelta of [-1, 1]) {
+          const targetFile = file + fileDelta;
+          const target = insideBoard(nextRank, targetFile) ? board[nextRank][targetFile] : null;
+          if (target && target.color !== color) mobility++;
+        }
+        continue;
+      }
+
+      const steps = piece.type === 'n' ? knightSteps : piece.type === 'k' ? kingSteps : null;
+      if (steps) {
+        for (const [rankDelta, fileDelta] of steps) {
+          const targetRank = rank + rankDelta;
+          const targetFile = file + fileDelta;
+          if (insideBoard(targetRank, targetFile) && board[targetRank][targetFile]?.color !== color) mobility++;
+        }
+        continue;
+      }
+
+      for (const [rankDelta, fileDelta] of rayDirections[piece.type] ?? []) {
+        for (let distance = 1; distance < 8; distance++) {
+          const targetRank = rank + rankDelta * distance;
+          const targetFile = file + fileDelta * distance;
+          if (!insideBoard(targetRank, targetFile)) break;
+          const target = board[targetRank][targetFile];
+          if (!target) {
+            mobility++;
+            continue;
+          }
+          if (target.color !== color) mobility++;
+          break;
+        }
+      }
+    }
+  }
+  return mobility;
+}
+
+function pawnStructureScore(board: EvaluationBoard): number {
+  const pawnFiles: Record<'w' | 'b', number[]> = { w: Array(8).fill(0), b: Array(8).fill(0) };
+  const pawns: Array<{ rank: number; file: number; color: 'w' | 'b' }> = [];
+  for (let rank = 0; rank < 8; rank++) {
+    for (let file = 0; file < 8; file++) {
+      const piece = board[rank][file];
+      if (piece?.type !== 'p') continue;
+      pawnFiles[piece.color][file]++;
+      pawns.push({ rank, file, color: piece.color });
+    }
+  }
+
+  const score = { value: 0 };
+  for (const pawn of pawns) {
+    const friendlyFiles = pawnFiles[pawn.color];
+    if (friendlyFiles[pawn.file] > 1) addSigned(score, pawn.color, -DOUBLED_PAWN_PENALTY);
+    const hasNeighbour = (pawn.file > 0 && friendlyFiles[pawn.file - 1] > 0) ||
+      (pawn.file < 7 && friendlyFiles[pawn.file + 1] > 0);
+    if (!hasNeighbour) addSigned(score, pawn.color, -ISOLATED_PAWN_PENALTY);
+
+    if (isPassedPawn(board, pawn.rank, pawn.file, pawn.color)) {
+      const advancement = pawn.color === 'w' ? 6 - pawn.rank : pawn.rank - 1;
+      addSigned(score, pawn.color, PASSED_PAWN_BONUS[Math.max(0, Math.min(6, advancement))]);
+    }
+  }
+  return score.value;
+}
+
+function endgameScore(board: EvaluationBoard, turn: 'w' | 'b', phase: number): number {
+  const endgameWeight = TOTAL_PHASE - phase;
+  if (endgameWeight <= 0) return 0;
+
+  const whiteKing = findKing(board, 'w');
+  const blackKing = findKing(board, 'b');
+  if (!whiteKing || !blackKing) return 0;
+
+  const score = { value: 0 };
+  const whiteCenterDistance = Math.abs(whiteKing.rank * 2 - 7) + Math.abs(whiteKing.file * 2 - 7);
+  const blackCenterDistance = Math.abs(blackKing.rank * 2 - 7) + Math.abs(blackKing.file * 2 - 7);
+  score.value += (blackCenterDistance - whiteCenterDistance) * ENDGAME_KING_ACTIVITY;
+
+  for (let rank = 0; rank < 8; rank++) {
+    for (let file = 0; file < 8; file++) {
+      const pawn = board[rank][file];
+      if (pawn?.type !== 'p' || !isPassedPawn(board, rank, file, pawn.color)) continue;
+      const ownKing = pawn.color === 'w' ? whiteKing : blackKing;
+      const enemyKing = pawn.color === 'w' ? blackKing : whiteKing;
+      const ownDistance = Math.max(Math.abs(ownKing.rank - rank), Math.abs(ownKing.file - file));
+      const enemyDistance = Math.max(Math.abs(enemyKing.rank - rank), Math.abs(enemyKing.file - file));
+      addSigned(score, pawn.color, (enemyDistance - ownDistance) * ENDGAME_KING_SUPPORT);
+    }
+  }
+
+  const sameFile = whiteKing.file === blackKing.file;
+  const sameRank = whiteKing.rank === blackKing.rank;
+  const kingDistance = Math.max(
+    Math.abs(whiteKing.rank - blackKing.rank),
+    Math.abs(whiteKing.file - blackKing.file),
+  );
+  if ((sameFile || sameRank) && kingDistance === 2) {
+    addSigned(score, turn === 'w' ? 'b' : 'w', OPPOSITION_BONUS);
+  }
+
+  return Math.round((score.value * endgameWeight) / TOTAL_PHASE);
+}
+
+function rookFileScore(board: EvaluationBoard): number {
+  const filePawns = Array.from({ length: 8 }, (_, file) =>
+    board.some((row) => row[file]?.type === 'p'),
+  );
+  const score = { value: 0 };
+  for (let rank = 0; rank < 8; rank++) {
+    for (let file = 0; file < 8; file++) {
+      const piece = board[rank][file];
+      if (piece?.type !== 'r') continue;
+      if (!filePawns[file]) addSigned(score, piece.color, OPEN_ROOK_FILE_BONUS);
+      else if (!board.some((row) => row[file]?.type === 'p' && row[file]?.color === piece.color)) {
+        addSigned(score, piece.color, SEMI_OPEN_ROOK_FILE_BONUS);
+      }
+    }
+  }
+  return score.value;
+}
+
+function kingSafetyScore(board: EvaluationBoard): number {
+  const score = { value: 0 };
+  for (const color of ['w', 'b'] as const) {
+    let kingRank = -1;
+    let kingFile = -1;
+    for (let rank = 0; rank < 8; rank++) {
+      for (let file = 0; file < 8; file++) {
+        if (board[rank][file]?.type === 'k' && board[rank][file]?.color === color) {
+          kingRank = rank;
+          kingFile = file;
+        }
+      }
+    }
+    if (kingRank < 0) continue;
+    const direction = color === 'w' ? -1 : 1;
+    let shield = 0;
+    for (const fileDelta of [-1, 0, 1]) {
+      const file = kingFile + fileDelta;
+      const rank = kingRank + direction;
+      if (insideBoard(rank, file) && board[rank][file]?.type === 'p' && board[rank][file]?.color === color) shield++;
+    }
+    addSigned(score, color, shield * KING_SHIELD_BONUS - (3 - shield) * KING_OPEN_FILE_PENALTY);
+  }
+  return score.value;
+}
 
 export function evaluate(game: Chess): number {
-  let score = 0;
-  const board = game.board();
+  let middlegame = 0;
+  let endgame = 0;
+  let phase = 0;
+  const board = game.board() as EvaluationBoard;
   for (let r = 0; r < 8; r++) {
     for (let f = 0; f < 8; f++) {
       const sq = board[r][f];
       if (!sq) continue;
       const idx = sq.color === 'w' ? r * 8 + f : (7 - r) * 8 + f;
-      const value = PIECE_VALUES[sq.type] + (PSTS[sq.type][idx] ?? 0);
-      score += sq.color === 'w' ? value : -value;
+      const middleValue = PIECE_VALUES[sq.type] + (PSTS[sq.type][idx] ?? 0);
+      const endValue = PIECE_VALUES[sq.type] + (PSTS_END[sq.type][idx] ?? 0);
+      middlegame += sq.color === 'w' ? middleValue : -middleValue;
+      endgame += sq.color === 'w' ? endValue : -endValue;
+      phase += PHASE_WEIGHTS[sq.type] ?? 0;
     }
   }
+  const materialPhase = Math.min(TOTAL_PHASE, phase);
+  const tapered = Math.round((middlegame * materialPhase + endgame * (TOTAL_PHASE - materialPhase)) / TOTAL_PHASE);
+  let score = tapered;
+  let whiteBishops = 0;
+  let blackBishops = 0;
+  for (const row of board) {
+    for (const piece of row) {
+      if (piece?.type !== 'b') continue;
+      if (piece.color === 'w') whiteBishops++;
+      else blackBishops++;
+    }
+  }
+  if (whiteBishops >= 2) score += BISHOP_PAIR_BONUS;
+  if (blackBishops >= 2) score -= BISHOP_PAIR_BONUS;
+  score += (mobilityFor(board, 'w') - mobilityFor(board, 'b')) * MOBILITY_WEIGHT;
+  score += pawnStructureScore(board) + rookFileScore(board);
+  score += Math.round((kingSafetyScore(board) * materialPhase) / TOTAL_PHASE);
+  score += endgameScore(board, game.turn(), materialPhase);
   return game.turn() === 'w' ? score : -score;
 }
 
@@ -118,7 +369,7 @@ export const LEVELS: Array<[number, number, number]> = [
   [3, 35, 0.05],
   [3, 15, 0],
   [3, 5, 0],
-  [3, 0, 0],
+  [4, 0, 0],
 ];
 
 /** Coach analysis: depth + time budget per position. */
@@ -129,6 +380,12 @@ export const ANALYZE_BUDGET_MS = 400;
 export const QUIESCENCE_DEPTH = 1;
 /** Hard safety bound for capture/check-evasion extensions in quiescence. */
 export const MAX_QUIESCENCE_PLY = 16;
+/** Null move is conservative: two plies are skipped only at non-root nodes. */
+export const NULL_MOVE_REDUCTION = 2;
+/** Late quiet moves are reduced by one ply, then re-searched when promising. */
+export const LMR_REDUCTION = 1;
+export const LMR_MIN_DEPTH = 2;
+export const LMR_MIN_MOVE_INDEX = 3;
 
 export const MATE_SCORE = 99000;
 export const MATE_THRESHOLD = 90000;
@@ -151,6 +408,7 @@ export function denormalizeForRetrieve(stored: number, ply: number): number {
 export type OrderingMode = 'legacy' | 'mvv-lva';
 
 export type OrderableMove = {
+  color?: string;
   from?: string;
   to?: string;
   piece?: string;
@@ -178,6 +436,10 @@ export function moveOrderScoreMvvLva(move: OrderableMove): number {
 
 const TT_MOVE_BONUS = 10_000_000;
 
+const KILLER_MOVE_BONUS = 1_500;
+const SECOND_KILLER_MOVE_BONUS = 750;
+const HISTORY_MAX = 100_000;
+
 export type HashMove = { from: string; to: string; promotion?: string } | null;
 
 function sameMove(a: OrderableMove, b: HashMove): boolean {
@@ -186,11 +448,64 @@ function sameMove(a: OrderableMove, b: HashMove): boolean {
   );
 }
 
-export function orderMoves<T extends OrderableMove>(moves: T[], hashMove: HashMove, mode: OrderingMode): T[] {
+function moveKey(move: OrderableMove): string {
+  return `${move.color ?? ''}:${move.from ?? ''}${move.to ?? ''}${move.promotion ?? ''}`;
+}
+
+/** Killer and history tables shared by all iterations of one root search. */
+export class MoveOrderingTables {
+  private killers = new Map<number, HashMove[]>();
+  private history = new Map<string, number>();
+
+  score(move: OrderableMove, ply: number): number {
+    const killers = this.killers.get(ply) ?? [];
+    const killerIndex = killers.findIndex((killer) => sameMove(move, killer));
+    const killerScore = killerIndex === 0 ? KILLER_MOVE_BONUS : killerIndex === 1 ? SECOND_KILLER_MOVE_BONUS : 0;
+    return killerScore + (this.history.get(moveKey(move)) ?? 0);
+  }
+
+  recordCutoff(move: OrderableMove, ply: number, depth: number): void {
+    if (move.captured || move.promotion || move.from === undefined || move.to === undefined) return;
+
+    const existing = this.killers.get(ply) ?? [];
+    const next = existing.filter((killer) => !sameMove(move, killer));
+    next.unshift({ from: move.from, to: move.to, promotion: move.promotion });
+    this.killers.set(ply, next.slice(0, 2));
+
+    const key = moveKey(move);
+    const bonus = Math.max(1, depth * depth);
+    this.history.set(key, Math.min(HISTORY_MAX, (this.history.get(key) ?? 0) + bonus));
+  }
+
+  clear(): void {
+    this.killers.clear();
+    this.history.clear();
+  }
+}
+
+export type MoveOrderingOptions = { ply?: number; tables?: MoveOrderingTables | null };
+
+export function orderMoves<T extends OrderableMove>(
+  moves: T[],
+  hashMove: HashMove,
+  mode: OrderingMode,
+  options: MoveOrderingOptions = {},
+): T[] {
+  const ply = options.ply ?? 0;
   const scored =
     mode === 'mvv-lva'
-      ? moves.map((m) => ({ m, s: (sameMove(m, hashMove) ? TT_MOVE_BONUS : 0) + moveOrderScoreMvvLva(m) }))
-      : moves.map((m) => ({ m, s: (sameMove(m, hashMove) ? TT_MOVE_BONUS : 0) + moveOrderScoreLegacy(m) }));
+      ? moves.map((m) => ({
+          m,
+          s: (sameMove(m, hashMove) ? TT_MOVE_BONUS : 0) +
+            moveOrderScoreMvvLva(m) +
+            (options.tables?.score(m, ply) ?? 0),
+        }))
+      : moves.map((m) => ({
+          m,
+          s: (sameMove(m, hashMove) ? TT_MOVE_BONUS : 0) +
+            moveOrderScoreLegacy(m) +
+            (options.tables?.score(m, ply) ?? 0),
+        }));
   scored.sort((a, b) => b.s - a.s);
   return scored.map((e) => e.m);
 }
@@ -266,7 +581,13 @@ export class TranspositionTable {
   }
 }
 
-export type SearchStats = { nodes: number; maxQuiescencePly?: number };
+export type SearchStats = {
+  nodes: number;
+  maxQuiescencePly?: number;
+  nullMoveCutoffs?: number;
+  reducedMoves?: number;
+  reductionResearches?: number;
+};
 
 export type SearchControl = {
   /** Absolute deadline in the same time domain as `now`. */
@@ -277,6 +598,7 @@ export type SearchControl = {
 
 export type SearchContext = {
   tt: TranspositionTable | null;
+  orderingTables: MoveOrderingTables | null;
   stats: SearchStats;
   ordering: OrderingMode;
   quiescenceDepth: number;
@@ -285,6 +607,7 @@ export type SearchContext = {
 
 export function createContext(opts?: {
   tt?: TranspositionTable | null;
+  orderingTables?: MoveOrderingTables | null;
   stats?: SearchStats;
   ordering?: OrderingMode;
   quiescenceDepth?: number;
@@ -292,6 +615,7 @@ export function createContext(opts?: {
 }): SearchContext {
   return {
     tt: opts?.tt ?? null,
+    orderingTables: opts?.orderingTables ?? null,
     stats: opts?.stats ?? { nodes: 0 },
     ordering: opts?.ordering ?? 'legacy',
     quiescenceDepth: opts?.quiescenceDepth ?? QUIESCENCE_DEPTH,
@@ -336,6 +660,10 @@ export function findHashMove(
     (m) => m.from === hash.from && m.to === hash.to && (m.promotion ?? undefined) === (hash.promotion ?? undefined),
   );
   return found ?? null;
+}
+
+function isCheckingMove(move: { san?: string }): boolean {
+  return /[+#]$/.test(move.san ?? '');
 }
 
 export function quiesce(
@@ -406,10 +734,14 @@ export function quiesce(
   if (qdepth <= 0 || qply >= MAX_QUIESCENCE_PLY) return standPat;
   if (standPat >= beta) return beta;
   if (standPat > alpha) alpha = standPat;
+  const forcingMoves = (moves as Array<OrderableMove & { san?: string }>).filter(
+    (move) => move.captured || move.promotion || isCheckingMove(move),
+  );
   const captures = orderMoves(
-    (moves as OrderableMove[]).filter((m) => m.captured || m.promotion),
+    forcingMoves,
     null,
     ctx.ordering,
+    { ply, tables: ctx.orderingTables },
   );
   for (const move of captures) {
     checkSearchAbort(ctx);
@@ -426,6 +758,19 @@ export function quiesce(
   return alpha;
 }
 
+function hasNonPawnMaterial(game: Chess): boolean {
+  return game.board().some((row) => row.some((piece) => piece && ['n', 'b', 'r', 'q'].includes(piece.type)));
+}
+
+function makeNullMove(game: Chess): Chess {
+  const fields = game.fen().split(' ');
+  fields[1] = fields[1] === 'w' ? 'b' : 'w';
+  fields[3] = '-';
+  fields[4] = String(Number(fields[4] ?? 0) + 1);
+  if (fields[1] === 'w') fields[5] = String(Number(fields[5] ?? 1) + 1);
+  return new Chess(fields.join(' '));
+}
+
 export function negamax(
   game: Chess,
   depth: number,
@@ -440,6 +785,28 @@ export function negamax(
     return game.isCheck() ? -MATE_SCORE + ply * MATE_PLY_FACTOR : 0;
   }
   if (game.isDraw()) return 0;
+
+  if (
+    depth > NULL_MOVE_REDUCTION &&
+    ply > 0 &&
+    Number.isFinite(beta) &&
+    !game.isCheck() &&
+    hasNonPawnMaterial(game)
+  ) {
+    const nullGame = makeNullMove(game);
+    const nullScore = -negamax(
+      nullGame,
+      depth - 1 - NULL_MOVE_REDUCTION,
+      -beta,
+      -beta + 1,
+      ply + 1,
+      ctx,
+    );
+    if (nullScore >= beta) {
+      ctx.stats.nullMoveCutoffs = (ctx.stats.nullMoveCutoffs ?? 0) + 1;
+      return nullScore;
+    }
+  }
 
   const key = ctx.tt ? TranspositionTable.keyFor(game) : null;
   let hashFrom: string | null = null;
@@ -466,16 +833,34 @@ export function negamax(
     moves,
     hashFrom && hashTo ? { from: hashFrom, to: hashTo, promotion: hashPromo } : null,
     ctx.ordering,
+    { ply, tables: ctx.orderingTables },
   );
   const originalAlpha = alpha;
   let best = -Infinity;
   let bestMove = ordered[0];
-  for (const move of ordered) {
+  for (let moveIndex = 0; moveIndex < ordered.length; moveIndex++) {
+    const move = ordered[moveIndex];
     checkSearchAbort(ctx);
     game.move(move);
     let score: number;
+    const isQuiet = !move.captured && !move.promotion && !isCheckingMove(move);
+    const reduction = isQuiet && depth >= LMR_MIN_DEPTH && moveIndex >= LMR_MIN_MOVE_INDEX ? LMR_REDUCTION : 0;
+    if (reduction > 0) ctx.stats.reducedMoves = (ctx.stats.reducedMoves ?? 0) + 1;
     try {
-      score = -negamax(game, depth - 1, -beta, -alpha, ply + 1, ctx);
+      if (moveIndex === 0 || !Number.isFinite(alpha)) {
+        score = -negamax(game, depth - 1, -beta, -alpha, ply + 1, ctx);
+      } else if (reduction > 0) {
+        score = -negamax(game, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, ctx);
+        if (score > alpha) {
+          ctx.stats.reductionResearches = (ctx.stats.reductionResearches ?? 0) + 1;
+          score = -negamax(game, depth - 1, -beta, -alpha, ply + 1, ctx);
+        }
+      } else {
+        score = -negamax(game, depth - 1, -alpha - 1, -alpha, ply + 1, ctx);
+        if (score > alpha && score < beta) {
+          score = -negamax(game, depth - 1, -beta, -alpha, ply + 1, ctx);
+        }
+      }
     } finally {
       game.undo();
     }
@@ -484,7 +869,10 @@ export function negamax(
       bestMove = move;
     }
     if (best > alpha) alpha = best;
-    if (alpha >= beta) break;
+    if (alpha >= beta) {
+      ctx.orderingTables?.recordCutoff(move, ply, depth);
+      break;
+    }
   }
   if (ctx.tt && key && Number.isFinite(best)) {
     const flag: TTFlag = best <= originalAlpha ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
@@ -531,14 +919,23 @@ export function analyzePosition(
   input: string | Chess,
   maxTimeMs: number,
   config: SearchConfig = MODIFIED_CONFIG,
+  control: SearchControl = {},
 ): { fen: string; best: { from: string; to: string } | null; moves: ScoredMove[]; stats: PositionStats } {
   // Accept either a bare FEN (older callers / benchmarks) or a live Chess
   // instance. A Chess instance carries repetition history, so draw-aware
   // search and the history-sensitive TT key actually work — a FEN cannot.
   const game = typeof input === 'string' ? new Chess(input) : input;
   const fen = game.fen();
-  const startedAt = monotonicNow();
+  const now = control.now ?? monotonicNow;
+  const startedAt = now();
+  const budgetMs = Number.isFinite(maxTimeMs) ? Math.max(0, maxTimeMs) : 0;
+  const searchControl: SearchControl = {
+    ...control,
+    now,
+    deadlineMs: control.deadlineMs ?? startedAt + budgetMs,
+  };
   const tt = config.useTT ? new TranspositionTable() : null;
+  const orderingTables = config.ordering === 'mvv-lva' ? new MoveOrderingTables() : null;
   const stats: SearchStats = { nodes: 0 };
   const moves = game.moves({ verbose: true });
   if (moves.length === 0) {
@@ -546,39 +943,37 @@ export function analyzePosition(
   }
   let scored = moves.map((move) => ({ move, score: -Infinity }));
   let depthReached = 0;
+  const ctx = createContext({
+    tt,
+    orderingTables,
+    stats,
+    ordering: config.ordering,
+    quiescenceDepth: QUIESCENCE_DEPTH,
+    control: searchControl,
+  });
   for (let depth = 1; depth <= ANALYZE_MAX_DEPTH; depth++) {
-    const budgetMs = depth <= 2 ? maxTimeMs * 4 : maxTimeMs;
-    const iteration: Array<{ move: (typeof moves)[number]; score: number }> = [];
     let aborted = false;
-    for (const { move } of scored) {
-      game.move(move);
-      let raw: number;
-      try {
-        raw = -negamax(game, depth - 1, -Infinity, Infinity, 1, {
-          tt,
-          stats,
-          ordering: config.ordering,
-          quiescenceDepth: QUIESCENCE_DEPTH,
-        });
-      } finally {
-        game.undo();
-      }
-      if (!Number.isFinite(raw)) {
-        aborted = true;
-        break;
-      }
-      iteration.push({ move, score: raw });
-      if (depth > 1 && monotonicNow() - startedAt > budgetMs) {
-        aborted = true;
-        break;
-      }
+    try {
+      checkSearchAbort(ctx);
+      const iteration = searchRootWithAspiration(
+        game,
+        scored.map(({ move }) => move),
+        depth,
+        scored[0]?.score ?? NaN,
+        ctx,
+        depth > 1 ? scored[0]?.move ?? null : null,
+      );
+      checkSearchAbort(ctx);
+      depthReached = depth;
+      scored = iteration.moves;
+    } catch (error) {
+      if (error !== SEARCH_ABORT) throw error;
+      aborted = true;
     }
     if (aborted) break;
-    depthReached = depth;
-    scored = iteration.sort((a, b) => b.score - a.score);
   }
   const valid = scored.filter((e) => Number.isFinite(e.score));
-  const positionStats = finalizeStats(stats, startedAt, depthReached);
+  const positionStats = finalizeStats(stats, startedAt, depthReached, now);
   if (valid.length === 0) return { fen, best: null, moves: [], stats: positionStats };
   return {
     fen,
@@ -607,6 +1002,7 @@ export function searchFixedDepth(
 ): { best: { from: string; to: string } | null; score: number | null; nodes: number } {
   const game = new Chess(fen);
   const tt = config.useTT ? new TranspositionTable() : null;
+  const orderingTables = config.ordering === 'mvv-lva' ? new MoveOrderingTables() : null;
   const stats: SearchStats = { nodes: 0 };
   const moves = game.moves({ verbose: true });
   if (moves.length === 0) return { best: null, score: null, nodes: 0 };
@@ -618,6 +1014,7 @@ export function searchFixedDepth(
     try {
       raw = -negamax(game, depth - 1, -Infinity, Infinity, 1, {
         tt,
+        orderingTables,
         stats,
         ordering: config.ordering,
         quiescenceDepth: QUIESCENCE_DEPTH,
@@ -631,6 +1028,87 @@ export function searchFixedDepth(
     }
   }
   return { best, score: bestScore, nodes: stats.nodes };
+}
+
+type RootIterationResult = {
+  moves: Array<{ move: Move; score: number }>;
+  best: Move;
+  bestScore: number;
+};
+
+const ASPIRATION_WINDOW = 50;
+
+function searchRootWithAspiration(
+  game: Chess,
+  moves: Move[],
+  depth: number,
+  previousScore: number,
+  ctx: SearchContext,
+  hashMove: HashMove,
+): RootIterationResult {
+  if (depth === 1 || !Number.isFinite(previousScore)) {
+    return searchRootIteration(game, moves, depth, ctx, -Infinity, Infinity, hashMove);
+  }
+
+  const alpha = previousScore - ASPIRATION_WINDOW;
+  const beta = previousScore + ASPIRATION_WINDOW;
+  const narrowed = searchRootIteration(game, moves, depth, ctx, alpha, beta, hashMove);
+  if (narrowed.bestScore > alpha && narrowed.bestScore < beta) return narrowed;
+
+  return searchRootIteration(game, moves, depth, ctx, -Infinity, Infinity, hashMove);
+}
+
+/** Root PVS pass. Aspiration callers repeat this with a full window on failure. */
+function searchRootIteration(
+  game: Chess,
+  moves: Move[],
+  depth: number,
+  ctx: SearchContext,
+  alpha: number,
+  beta: number,
+  hashMove: HashMove,
+): RootIterationResult {
+  const ordered = orderMoves(moves, hashMove, ctx.ordering, { ply: 0, tables: ctx.orderingTables });
+  const scored: Array<{ move: Move; score: number }> = [];
+  let localAlpha = alpha;
+  let best = ordered[0];
+  let bestScore = -Infinity;
+
+  for (let moveIndex = 0; moveIndex < ordered.length; moveIndex++) {
+    const move = ordered[moveIndex];
+    checkSearchAbort(ctx);
+    game.move(move);
+    let score: number;
+    try {
+      if (game.isCheckmate()) {
+        score = MATE_SCORE - MATE_PLY_FACTOR;
+      } else if (moveIndex === 0 || !Number.isFinite(localAlpha)) {
+        score = -negamax(game, depth - 1, -beta, -localAlpha, 1, ctx);
+      } else {
+        score = -negamax(game, depth - 1, -localAlpha - 1, -localAlpha, 1, ctx);
+        if (score > localAlpha && score < beta) {
+          score = -negamax(game, depth - 1, -beta, -localAlpha, 1, ctx);
+        }
+      }
+    } finally {
+      game.undo();
+    }
+    checkSearchAbort(ctx);
+    scored.push({ move, score });
+    if (score > bestScore) {
+      bestScore = score;
+      best = move;
+    }
+    if (score > localAlpha) localAlpha = score;
+    if (bestScore >= MATE_SCORE - MATE_PLY_FACTOR) break;
+    if (localAlpha >= beta) break;
+  }
+
+  return {
+    moves: scored.sort((a, b) => b.score - a.score),
+    best,
+    bestScore,
+  };
 }
 
 
@@ -661,9 +1139,11 @@ export function playSearch(
     deadlineMs: control.deadlineMs ?? startedAt + THINK_BUDGET_MS,
   };
   const tt = config.useTT ? new TranspositionTable() : null;
+  const orderingTables = config.ordering === 'mvv-lva' ? new MoveOrderingTables() : null;
   const stats: SearchStats = { nodes: 0 };
   const ctx = createContext({
     tt,
+    orderingTables,
     stats,
     ordering: config.ordering,
     quiescenceDepth: QUIESCENCE_DEPTH,
@@ -674,34 +1154,30 @@ export function playSearch(
   let scored = moves.map((move) => ({ move, score: -Infinity }));
   let depthReached = 0;
   for (let depth = 1; depth <= maxDepth; depth++) {
-    const iteration: Array<{ move: (typeof moves)[number]; score: number }> = [];
-    let alpha = -Infinity;
     let aborted = false;
     try {
       checkSearchAbort(ctx);
-      for (const { move } of scored) {
-        checkSearchAbort(ctx);
-        game.move(move);
-        const childBeta = alpha === -Infinity ? Infinity : -alpha + 1;
-        let raw: number;
-        try {
-          raw = -negamax(game, depth - 1, -Infinity, childBeta, 1, ctx);
-        } finally {
-          game.undo();
-        }
-        checkSearchAbort(ctx);
-        iteration.push({ move, score: raw });
-        if (raw > alpha) alpha = raw;
-      }
+      const iteration = searchRootWithAspiration(
+        game,
+        scored.map(({ move }) => move),
+        depth,
+        scored[0]?.score ?? NaN,
+        ctx,
+        depth > 1 ? scored[0]?.move ?? null : null,
+      );
+      checkSearchAbort(ctx);
+      depthReached = depth;
+      scored = iteration.moves
+        .map((entry) => ({
+          ...entry,
+          score: entry.score + (noise > 0 ? (Math.random() * 2 - 1) * noise : 0),
+        }))
+        .sort((a, b) => b.score - a.score);
     } catch (error) {
       if (error !== SEARCH_ABORT) throw error;
       aborted = true;
     }
     if (aborted) break;
-    depthReached = depth;
-    scored = iteration
-      .map((e) => ({ ...e, score: e.score + (noise > 0 ? (Math.random() * 2 - 1) * noise : 0) }))
-      .sort((a, b) => b.score - a.score);
   }
   let chosen = depthReached > 0 ? scored[0].move : moves[0];
   if (depthReached > 0 && blunder > 0 && Math.random() < blunder) {
