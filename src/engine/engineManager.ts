@@ -44,9 +44,9 @@ export class EngineManager {
     }
   }
 
-  dispose(engineId?: EngineId): void {
+  dispose(engineId?: EngineId, purpose?: EnginePurpose): void {
     for (const [key, engine] of this.instances) {
-      if (!engineId || key.startsWith(`${engineId}:`)) {
+      if ((!engineId || key.startsWith(`${engineId}:`)) && (!purpose || key === `${engineId}:${purpose}`)) {
         engine.dispose();
         this.instances.delete(key);
       }
