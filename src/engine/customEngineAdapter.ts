@@ -1,11 +1,9 @@
-import type { PositionInput } from '../game/core';
+import type { PositionInput, UciMove } from '../game/core';
 import {
   isAnalyzeWorkerResponse,
-  nextRequestId,
   type AnalyzeRequest,
   type AnalyzeResponse,
   type PlayRequest,
-  type WorkerResponse,
 } from './protocol';
 import { PlayWorkerClient } from './workerClient';
 import type {
@@ -76,8 +74,8 @@ export class CustomEngineAdapter implements ChessEngine {
       engine: this.identity,
       outcome: response.outcome,
       move: {
-        from: response.from as EnginePlayResult['move'] extends infer M ? M extends { from: infer F } ? F : never : never,
-        to: response.to as EnginePlayResult['move'] extends infer M ? M extends { to: infer T } ? T : never : never,
+        from: response.from as UciMove['from'],
+        to: response.to as UciMove['to'],
         ...(response.promotion ? { promotion: response.promotion as 'q' | 'r' | 'b' | 'n' } : {}),
       },
       depthReached: response.depthReached,
@@ -96,7 +94,7 @@ export class CustomEngineAdapter implements ChessEngine {
     this.pendingAnalysis.set(request.requestId, controller);
     const workerRequest: AnalyzeRequest = {
       mode: 'analyze',
-      requestId: request.requestId || nextRequestId(),
+      requestId: request.requestId,
       gameId: request.gameId,
       fen: request.fen,
       maxTimeMs: request.maxTimeMs,
