@@ -30,6 +30,7 @@ export class CustomEngineAdapter implements ChessEngine {
   private readonly playClient: PlayWorkerClient;
   private analysisWorker: Worker | null = null;
   private readonly pendingAnalysis = new Map<string, AbortController>();
+  private readonly pendingPlay = new Map<string, AbortController>();
   private readonly createAnalysisWorker: () => Worker;
 
   constructor(options: CustomEngineAdapterOptions) {
@@ -50,11 +51,22 @@ export class CustomEngineAdapter implements ChessEngine {
       attempt: request.attempt,
       thinkBudgetMs: request.thinkBudgetMs,
     };
-    const response = await this.playClient.request(
-      workerRequest,
-      request.thinkBudgetMs + 500,
-      request.signal,
-    );
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (request.signal?.aborted) controller.abort();
+    request.signal?.addEventListener('abort', abort, { once: true });
+    this.pendingPlay.set(request.requestId, controller);
+    let response: Awaited<ReturnType<PlayWorkerClient['request']>>;
+    try {
+      response = await this.playClient.request(
+        workerRequest,
+        request.thinkBudgetMs + 500,
+        controller.signal,
+      );
+    } finally {
+      this.pendingPlay.delete(request.requestId);
+      request.signal?.removeEventListener('abort', abort);
+    }
     if (response.type === 'terminal') {
       return {
         engine: this.identity,
@@ -109,10 +121,13 @@ export class CustomEngineAdapter implements ChessEngine {
   }
 
   cancel(requestId: string): void {
+    this.pendingPlay.get(requestId)?.abort();
     this.pendingAnalysis.get(requestId)?.abort();
   }
 
   dispose(): void {
+    for (const controller of this.pendingPlay.values()) controller.abort();
+    this.pendingPlay.clear();
     this.playClient.dispose();
     for (const controller of this.pendingAnalysis.values()) controller.abort();
     this.pendingAnalysis.clear();
