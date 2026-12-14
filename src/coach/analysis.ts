@@ -3,7 +3,7 @@ import { gradeFor, accuracyFromMoves, gradeCounts, type Grade } from './grades';
 import { commentFor } from './commentary';
 import { detectOpening } from './openings';
 import type { PositionInput } from '../game/core';
-import type { ChessEngine, EngineAnalysisResult } from '../engine/types';
+import type { ChessEngine, EngineAnalysisResult, EngineId } from '../engine/types';
 import {
   isAnalyzeWorkerResponse,
   nextRequestId,
@@ -37,7 +37,7 @@ export type GameReport = {
   opening: string | null;
   analysisStatus?: 'complete';
   analysisSchemaVersion?: number;
-  engine?: 'custom';
+  engine?: EngineId;
   engineVersion?: string;
   gameFingerprint?: string;
   createdAt?: number;
