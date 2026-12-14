@@ -188,9 +188,10 @@ export async function analyzeGame(
   // analysis always uses the default.
   maxTimeMs: number = ANALYZE_PLY_MS,
   positionHistory?: PositionInput,
+  engineAdapter?: ChessEngine,
 ): Promise<GameReport | null> {
-  const engine = getWorker();
-  if (!engine) return null;
+  const worker = engineAdapter ? null : getWorker();
+  if (!engineAdapter && !worker) return null;
   const total = Math.min(fens.length, sanHistory.length);
   if (total === 0) return null;
 
