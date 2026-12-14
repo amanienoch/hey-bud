@@ -1,5 +1,6 @@
 import { Chess, type Move } from 'chess.js';
 import { THINK_BUDGET_MS } from './config';
+import { BOT_REGISTRY } from './botRegistry';
 
 export { THINK_BUDGET_MS } from './config';
 
@@ -361,16 +362,10 @@ export function evaluate(game: Chess): number {
 // Maximus (level 8) entries without an explicit, separately tested decision.
 
 /** Level: [max depth, centipawn noise, blunder chance]. Index 7 is Maximus. */
-export const LEVELS: Array<[number, number, number]> = [
-  [1, 180, 0.45],
-  [1, 120, 0.3],
-  [2, 90, 0.2],
-  [2, 60, 0.1],
-  [3, 35, 0.05],
-  [3, 15, 0],
-  [3, 5, 0],
-  [4, 0, 0],
-];
+export const LEVELS: Array<[number, number, number]> = BOT_REGISTRY.map((bot) => {
+  if (!bot.search) throw new Error(`Bot "${bot.id}" is missing its custom search profile.`);
+  return [bot.search.maxDepth, bot.search.noiseCp, bot.search.blunderChance];
+});
 
 /** Coach analysis: depth + time budget per position. */
 export const ANALYZE_MAX_DEPTH = 3;
