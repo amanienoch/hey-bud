@@ -278,7 +278,7 @@ export default function App() {
   // never touched while it is active.
   const [exploration, setExploration] = useState<ExplorationState | null>(null);
 
-  const cancelAnalysisRef = useRef({ value: false });
+  const cancelAnalysisRef = useRef<{ value: boolean; controller?: AbortController }>({ value: false });
   const analyzedGameKeyRef = useRef<string | null>(null);
   // Timer that snaps the board back to the exercise position after a wrong try.
   const exerciseResetTimerRef = useRef<number | null>(null);
