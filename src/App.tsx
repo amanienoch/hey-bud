@@ -12,7 +12,7 @@ import { SettingsPanel } from './components/SettingsPanel';
 import { HistoryPanel, type SavedGame } from './components/HistoryPanel';
 import { CoachReportModal } from './components/CoachReportModal';
 import { CoachPanel } from './components/CoachPanel';
-import { analyzeGame, getWorker, requestAnalysis, type GameReport } from './coach/analysis';
+import { analyzeGame, analyzePositionWithEngine, type GameReport } from './coach/analysis';
 import {
   selectExercises,
   evaluateAttempt,
@@ -47,9 +47,11 @@ import {
   recoverBotMove,
   requestForAttempt,
   retryBudgetFromClock,
-  WORKER_TIMEOUT_GRACE_MS,
+  type RecoveryAttemptResponse,
 } from './engine/recovery';
-import { PlayWorkerClient, WorkerRequestError } from './engine/workerClient';
+import { WorkerRequestError } from './engine/workerClient';
+import { createEngineManager } from './engine/engineFactory';
+import { BOT_REGISTRY } from './engine/botRegistry';
 import {
   MAINLINE_ID,
   appendVariationMove,
@@ -67,18 +69,9 @@ import {
 
 const FILES = 'abcdefgh';
 const HISTORY_KEY = 'chess.history.v1';
-const COACH_REPORT_SCHEMA_VERSION = 1;
+const COACH_REPORT_SCHEMA_VERSION = 2;
 
-const BOTS = [
-  { name: 'Pip', rating: 250 },
-  { name: 'Sprout', rating: 500 },
-  { name: 'Rocky', rating: 800 },
-  { name: 'Blitz', rating: 1100 },
-  { name: 'Vega', rating: 1400 },
-  { name: 'Onyx', rating: 1700 },
-  { name: 'Raptor', rating: 2000 },
-  { name: 'Maximus', rating: 2200 },
-];
+const BOTS = BOT_REGISTRY;
 
 type Opponent = 'human' | number; // number = bot level 1-8
 
@@ -208,8 +201,8 @@ function hasValidSavedReport(saved: SavedGame): boolean {
     report &&
       report.analysisStatus === 'complete' &&
       report.analysisSchemaVersion === COACH_REPORT_SCHEMA_VERSION &&
-      report.engine === 'custom' &&
-      report.engineVersion === 'hey-bud-custom' &&
+      (report.engine === 'custom' || report.engine === 'stockfish-lite' || report.engine === 'stockfish-full') &&
+      typeof report.engineVersion === 'string' &&
       fingerprint &&
       report.gameFingerprint === fingerprint,
   );
@@ -230,6 +223,9 @@ function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
 
 export default function App() {
   const game = useChessGame();
+  const engineManagerRef = useRef<ReturnType<typeof createEngineManager> | null>(null);
+  if (!engineManagerRef.current) engineManagerRef.current = createEngineManager();
+  const engineManager = engineManagerRef.current;
   const developmentFaultMode = import.meta.env.DEV ? getDevelopmentFaultMode() : null;
   const [orientation, setOrientation] = useState<'white' | 'black'>('white');
   const [selected, setSelected] = useState<Square | null>(null);
@@ -282,7 +278,7 @@ export default function App() {
   // never touched while it is active.
   const [exploration, setExploration] = useState<ExplorationState | null>(null);
 
-  const cancelAnalysisRef = useRef({ value: false });
+  const cancelAnalysisRef = useRef<{ value: boolean; controller?: AbortController }>({ value: false });
   const analyzedGameKeyRef = useRef<string | null>(null);
   // Timer that snaps the board back to the exercise position after a wrong try.
   const exerciseResetTimerRef = useRef<number | null>(null);
@@ -324,7 +320,7 @@ export default function App() {
     }
     if (analyzedGameKeyRef.current === analysisKey) return;
     analyzedGameKeyRef.current = analysisKey;
-    const cancelled = { value: false };
+    const cancelled = { value: false, controller: new AbortController() };
     cancelAnalysisRef.current = cancelled;
     setReport(null);
     setAnalysisError(null);
@@ -335,6 +331,7 @@ export default function App() {
       cancelled,
       undefined,
       game.history,
+      engineManager.resolve('custom', 'analysis'),
     )
       .then((r) => {
         if (cancelled.value) return;
@@ -368,6 +365,7 @@ export default function App() {
       });
     return () => {
       cancelled.value = true;
+      cancelled.controller.abort();
     };
   }, [activeReviewGame, game.result, game.getPgn, game.positions, game.sanHistory, game.history, game.plyCount]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -375,6 +373,7 @@ export default function App() {
   useEffect(() => {
     if (!game.result && game.plyCount === 0) {
       cancelAnalysisRef.current.value = true;
+      cancelAnalysisRef.current.controller?.abort();
       analyzedGameKeyRef.current = null;
       setReport(null);
       setActiveReviewGame(null);
@@ -451,17 +450,6 @@ export default function App() {
     if (game.result) setShowResultModal(true);
   }, [game.result]);
 
-  // One worker client belongs to gameplay only; Coach owns its analysis worker.
-  const botWorkerRef = useRef<PlayWorkerClient | null>(null);
-  if (!botWorkerRef.current) {
-    botWorkerRef.current = new PlayWorkerClient(
-      () =>
-        new Worker(new URL('./engine/chessEngine.worker.ts', import.meta.url), {
-          type: 'module',
-        }),
-    );
-  }
-  const botWorker = botWorkerRef.current;
   const activeBotAbortRef = useRef<AbortController | null>(null);
   // The operation ID cancels the whole logical turn; every worker attempt also
   // gets a distinct request ID, even when its FEN is identical.
@@ -469,13 +457,13 @@ export default function App() {
   const gameIdRef = useRef(0);
   const clockRef = useRef(game.clock);
   clockRef.current = game.clock;
-  useEffect(() => () => botWorker.dispose(), [botWorker]);
+  useEffect(() => () => engineManager.dispose(), [engineManager]);
 
   function invalidateBotRequest() {
     botRequestRef.current += 1;
     activeBotAbortRef.current?.abort();
     activeBotAbortRef.current = null;
-    botWorker.dispose();
+    engineManager.dispose('custom', 'gameplay');
   }
 
   // The engine moves for `engineColor` whenever it is that side's turn.
@@ -547,7 +535,7 @@ export default function App() {
           throw new WorkerRequestError(`Injected worker failure for attempt ${attempt}.`);
         }
         if (developmentFaultMode === 'crash-retry-succeeds' && attempt === 0) {
-          botWorker.restart();
+          engineManager.dispose('custom', 'gameplay');
           throw new WorkerRequestError('Injected worker crash.');
         }
         if (
@@ -557,27 +545,70 @@ export default function App() {
         ) {
           return createDevelopmentIncompleteResponse(request);
         }
-        const response = await botWorker.request(
-          request,
-          budgetMs + WORKER_TIMEOUT_GRACE_MS,
-          controller.signal,
-        );
-        if (response.type === 'error' && response.recoverable) {
-          botWorker.restart();
-          throw new WorkerRequestError(response.message);
+        const engine = engineManager.resolve('custom', 'gameplay');
+        const result = await engine.play({ ...request, signal: controller.signal });
+        let response: RecoveryAttemptResponse;
+        if (result.outcome === 'terminal') {
+          response = {
+            ...request,
+            type: 'terminal',
+            mode: 'play',
+            engine: 'custom',
+            reason: 'no-legal-moves',
+          };
+        } else if (result.outcome === 'searched') {
+          response = {
+            ...request,
+            type: 'move',
+            mode: 'play',
+            engine: 'custom',
+            outcome: 'searched',
+            from: result.move.from,
+            to: result.move.to,
+            ...(result.move.promotion ? { promotion: result.move.promotion } : {}),
+            stats: {
+              nodes: result.nodes,
+              elapsedMs: result.elapsedMs,
+              nps: result.elapsedMs > 0 ? Math.round(result.nodes * 1000 / result.elapsedMs) : 0,
+              depthReached: result.depthReached,
+            },
+            depthReached: result.depthReached,
+            iterationCompleted: true,
+            attempt,
+          };
+        } else {
+          response = {
+            ...request,
+            type: 'move',
+            mode: 'play',
+            engine: 'custom',
+            outcome: 'fallback',
+            from: result.move.from,
+            to: result.move.to,
+            ...(result.move.promotion ? { promotion: result.move.promotion } : {}),
+            stats: {
+              nodes: result.nodes,
+              elapsedMs: result.elapsedMs,
+              nps: result.elapsedMs > 0 ? Math.round(result.nodes * 1000 / result.elapsedMs) : 0,
+              depthReached: 0,
+            },
+            depthReached: 0,
+            iterationCompleted: false,
+            attempt,
+          };
         }
         if (
           response.type === 'move' &&
           !isLegalResponseMove(requestFen, response)
         ) {
-          botWorker.restart();
+          engineManager.dispose('custom', 'gameplay');
           throw new WorkerRequestError('Worker returned an illegal move.');
         }
         if (
           response.type === 'terminal' &&
           new Chess(requestFen).moves({ verbose: true }).length !== 0
         ) {
-          botWorker.restart();
+          engineManager.dispose('custom', 'gameplay');
           throw new WorkerRequestError('Worker reported a non-terminal position as terminal.');
         }
         return response;
@@ -621,7 +652,7 @@ export default function App() {
       if (botRequestRef.current === operationId) botRequestRef.current += 1;
       if (activeBotAbortRef.current === controller) activeBotAbortRef.current = null;
       controller.abort();
-      botWorker.dispose();
+      engineManager.dispose('custom', 'gameplay');
     };
   }, [botLevel, engineColor, game.fen, game.turn, game.result, game.isReviewing, variationTrainingActive]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1084,10 +1115,12 @@ export default function App() {
     setExerciseLastMove({ from, to });
     setExerciseFen(board.fen());
 
-    const engine = getWorker();
-    const response = engine
-      ? await requestAnalysis(engine, exercise.fenBefore, ATTEMPT_ANALYZE_MS)
-      : null;
+    const analysisEngine = engineManager.resolve('custom', 'analysis');
+    const response = await analyzePositionWithEngine(
+      analysisEngine,
+      exercise.fenBefore,
+      ATTEMPT_ANALYZE_MS,
+    );
 
     // The user navigated away / a new game started while the engine was thinking.
     if (attemptTokenRef.current !== token) return;
