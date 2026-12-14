@@ -34,7 +34,6 @@ export type EngineAnalysisRequest = EngineRequestIdentity & {
 
 export type EnginePlayResult = {
   engine: EngineIdentity;
-  move: UciMove;
   outcome: 'searched' | 'fallback' | 'terminal';
   move: UciMove | null;
   depthReached: number;
