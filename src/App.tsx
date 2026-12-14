@@ -572,15 +572,11 @@ export default function App() {
               iterationCompleted: result.outcome === 'searched',
               attempt,
             };
-        if (response.type === 'error' && response.recoverable) {
-          engineManager.dispose('custom');
-          throw new WorkerRequestError(response.message);
-        }
         if (
           response.type === 'move' &&
           !isLegalResponseMove(requestFen, response)
         ) {
-          botWorker.restart();
+          engineManager.dispose('custom');
           throw new WorkerRequestError('Worker returned an illegal move.');
         }
         if (
@@ -631,7 +627,7 @@ export default function App() {
       if (botRequestRef.current === operationId) botRequestRef.current += 1;
       if (activeBotAbortRef.current === controller) activeBotAbortRef.current = null;
       controller.abort();
-      botWorker.dispose();
+      engineManager.dispose('custom');
     };
   }, [botLevel, engineColor, game.fen, game.turn, game.result, game.isReviewing, variationTrainingActive]); // eslint-disable-line react-hooks/exhaustive-deps
 
