@@ -32,14 +32,23 @@ export type EngineAnalysisRequest = EngineRequestIdentity & {
   multiPv?: number;
 };
 
-export type EnginePlayResult = {
-  engine: EngineIdentity;
-  outcome: 'searched' | 'fallback' | 'terminal';
-  move: UciMove | null;
-  depthReached: number;
-  nodes: number;
-  elapsedMs: number;
-};
+export type EnginePlayResult =
+  | {
+      engine: EngineIdentity;
+      outcome: 'searched' | 'fallback';
+      move: UciMove;
+      depthReached: number;
+      nodes: number;
+      elapsedMs: number;
+    }
+  | {
+      engine: EngineIdentity;
+      outcome: 'terminal';
+      move: null;
+      depthReached: 0;
+      nodes: 0;
+      elapsedMs: 0;
+    };
 
 export type EngineAnalysisLine = {
   move: UciMove;
