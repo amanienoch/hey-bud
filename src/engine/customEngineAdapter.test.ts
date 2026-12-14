@@ -85,7 +85,7 @@ describe('CustomEngineAdapter', () => {
       maxTimeMs: 100,
     });
     expect(result?.best).toEqual({ from: 'e2', to: 'e4' });
-    expect(result?.lines.at(0)?.score).toBe(24);
+    expect(result?.lines[0]?.score).toBe(24);
     adapter.dispose();
     expect(playWorker.terminated).toBe(true);
     expect(analysisWorker.terminated).toBe(true);
