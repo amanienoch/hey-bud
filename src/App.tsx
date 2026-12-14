@@ -201,7 +201,7 @@ function hasValidSavedReport(saved: SavedGame): boolean {
     report &&
       report.analysisStatus === 'complete' &&
       report.analysisSchemaVersion === COACH_REPORT_SCHEMA_VERSION &&
-      report.engine !== undefined &&
+      (report.engine === 'custom' || report.engine === 'stockfish-lite' || report.engine === 'stockfish-full') &&
       typeof report.engineVersion === 'string' &&
       fingerprint &&
       report.gameFingerprint === fingerprint,
