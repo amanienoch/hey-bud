@@ -69,7 +69,7 @@ import {
 
 const FILES = 'abcdefgh';
 const HISTORY_KEY = 'chess.history.v1';
-const COACH_REPORT_SCHEMA_VERSION = 1;
+const COACH_REPORT_SCHEMA_VERSION = 2;
 
 const BOTS = BOT_REGISTRY;
 
@@ -201,8 +201,8 @@ function hasValidSavedReport(saved: SavedGame): boolean {
     report &&
       report.analysisStatus === 'complete' &&
       report.analysisSchemaVersion === COACH_REPORT_SCHEMA_VERSION &&
-      report.engine === 'custom' &&
-      report.engineVersion === 'hey-bud-custom' &&
+      report.engine !== undefined &&
+      typeof report.engineVersion === 'string' &&
       fingerprint &&
       report.gameFingerprint === fingerprint,
   );
@@ -320,7 +320,7 @@ export default function App() {
     }
     if (analyzedGameKeyRef.current === analysisKey) return;
     analyzedGameKeyRef.current = analysisKey;
-    const cancelled = { value: false };
+    const cancelled = { value: false, controller: new AbortController() };
     cancelAnalysisRef.current = cancelled;
     setReport(null);
     setAnalysisError(null);
@@ -365,6 +365,7 @@ export default function App() {
       });
     return () => {
       cancelled.value = true;
+      cancelled.controller.abort();
     };
   }, [activeReviewGame, game.result, game.getPgn, game.positions, game.sanHistory, game.history, game.plyCount]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -372,6 +373,7 @@ export default function App() {
   useEffect(() => {
     if (!game.result && game.plyCount === 0) {
       cancelAnalysisRef.current.value = true;
+      cancelAnalysisRef.current.controller?.abort();
       analyzedGameKeyRef.current = null;
       setReport(null);
       setActiveReviewGame(null);
