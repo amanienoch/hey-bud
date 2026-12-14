@@ -81,6 +81,7 @@ export async function analyzePositionWithEngine(
   fen: string,
   maxTimeMs: number,
   history?: PositionInput,
+  signal?: AbortSignal,
 ): Promise<AnalyzeResponse | null> {
   const request: AnalyzeRequest = {
     mode: 'analyze',
@@ -96,6 +97,7 @@ export async function analyzePositionWithEngine(
     fen,
     maxTimeMs,
     ...(history ? { history } : {}),
+    ...(signal ? { signal } : {}),
   });
   return result ? toWorkerAnalysis(result, request) : null;
 }
@@ -183,7 +185,7 @@ export async function analyzeGame(
   fens: string[],
   sanHistory: string[],
   onProgress: (done: number, total: number) => void,
-  cancelled: { value: boolean },
+  cancelled: { value: boolean; controller?: AbortController },
   // Optional per-position engine budget override (test seam); production
   // analysis always uses the default.
   maxTimeMs: number = ANALYZE_PLY_MS,
@@ -204,7 +206,7 @@ export async function analyzeGame(
       ? { baseFen: positionHistory.baseFen, moves: positionHistory.moves.slice(0, ply) }
       : undefined;
     const response = engineAdapter
-      ? await analyzePositionWithEngine(engineAdapter, fen, maxTimeMs, history)
+      ? await analyzePositionWithEngine(engineAdapter, fen, maxTimeMs, history, cancelled.controller?.signal)
       : await requestAnalysis(worker!, fen, maxTimeMs, history);
     if (cancelled.value) return null;
     if (!response) return null;
@@ -257,7 +259,7 @@ export async function analyzeGame(
           ? { baseFen: positionHistory.baseFen, moves: positionHistory.moves.slice(0, ply + 1) }
           : undefined;
         const reply = engineAdapter
-          ? await analyzePositionWithEngine(engineAdapter, fens[ply + 1], maxTimeMs, replyHistory)
+          ? await analyzePositionWithEngine(engineAdapter, fens[ply + 1], maxTimeMs, replyHistory, cancelled.controller?.signal)
           : await requestAnalysis(worker!, fens[ply + 1], maxTimeMs, replyHistory);
         const replySan = reply?.moves[0]?.san;
         const replyMove = replySan
