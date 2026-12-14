@@ -192,7 +192,10 @@ export class CustomEngineAdapter implements ChessEngine {
   private normalizeAnalysis(response: AnalyzeResponse): EngineAnalysisResult {
     return {
       engine: this.identity,
-      best: response.best ? { ...response.best } : null,
+      best: response.best ? {
+        from: response.best.from as UciMove['from'],
+        to: response.best.to as UciMove['to'],
+      } : null,
       lines: response.moves.map((move) => ({
         move: {
           from: move.from as EngineAnalysisResult['lines'][number]['move']['from'],
