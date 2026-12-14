@@ -364,7 +364,7 @@ export function evaluate(game: Chess): number {
 /** Level: [max depth, centipawn noise, blunder chance]. Index 7 is Maximus. */
 export const LEVELS: Array<[number, number, number]> = BOT_REGISTRY.map((bot) => {
   if (!bot.search) throw new Error(`Bot "${bot.id}" is missing its custom search profile.`);
-  return [bot.search.maxDepth, bot.search.noiseCp, bot.search.blunderChance];
+  return [bot.search.maxDepth, bot.search.noiseCp, bot.search.blunderChance] as [number, number, number];
 });
 
 /** Coach analysis: depth + time budget per position. */
