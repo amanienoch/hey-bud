@@ -461,7 +461,7 @@ export default function App() {
     botRequestRef.current += 1;
     activeBotAbortRef.current?.abort();
     activeBotAbortRef.current = null;
-    engineManager.dispose('custom');
+    engineManager.dispose('custom', 'gameplay');
   }
 
   // The engine moves for `engineColor` whenever it is that side's turn.
@@ -533,7 +533,7 @@ export default function App() {
           throw new WorkerRequestError(`Injected worker failure for attempt ${attempt}.`);
         }
         if (developmentFaultMode === 'crash-retry-succeeds' && attempt === 0) {
-          engineManager.dispose('custom');
+          engineManager.dispose('custom', 'gameplay');
           throw new WorkerRequestError('Injected worker crash.');
         }
         if (
@@ -599,14 +599,14 @@ export default function App() {
           response.type === 'move' &&
           !isLegalResponseMove(requestFen, response)
         ) {
-          engineManager.dispose('custom');
+          engineManager.dispose('custom', 'gameplay');
           throw new WorkerRequestError('Worker returned an illegal move.');
         }
         if (
           response.type === 'terminal' &&
           new Chess(requestFen).moves({ verbose: true }).length !== 0
         ) {
-          engineManager.dispose('custom');
+          engineManager.dispose('custom', 'gameplay');
           throw new WorkerRequestError('Worker reported a non-terminal position as terminal.');
         }
         return response;
@@ -650,7 +650,7 @@ export default function App() {
       if (botRequestRef.current === operationId) botRequestRef.current += 1;
       if (activeBotAbortRef.current === controller) activeBotAbortRef.current = null;
       controller.abort();
-      engineManager.dispose('custom');
+      engineManager.dispose('custom', 'gameplay');
     };
   }, [botLevel, engineColor, game.fen, game.turn, game.result, game.isReviewing, variationTrainingActive]); // eslint-disable-line react-hooks/exhaustive-deps
 
