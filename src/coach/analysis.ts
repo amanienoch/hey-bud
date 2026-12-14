@@ -3,6 +3,7 @@ import { gradeFor, accuracyFromMoves, gradeCounts, type Grade } from './grades';
 import { commentFor } from './commentary';
 import { detectOpening } from './openings';
 import type { PositionInput } from '../game/core';
+import type { ChessEngine, EngineAnalysisResult } from '../engine/types';
 import {
   isAnalyzeWorkerResponse,
   nextRequestId,
@@ -51,6 +52,53 @@ const PIECE_MATERIAL: Record<string, number> = { p: 100, n: 300, b: 300, r: 500,
 // chess.js — so the historical 400ms budget (which only completed depth 1)
 // was raised to the smallest value that reliably completes depth 2.
 const ANALYZE_PLY_MS = 1500;
+
+function toWorkerAnalysis(result: EngineAnalysisResult, request: AnalyzeRequest): AnalyzeResponse {
+  return {
+    requestId: request.requestId,
+    gameId: request.gameId,
+    fen: request.fen,
+    type: 'analysis',
+    mode: 'analyze',
+    engine: 'custom',
+    best: result.best ? { from: result.best.from, to: result.best.to } : null,
+    moves: result.lines.map((line) => ({
+      ...line.move,
+      san: line.san,
+      score: line.score,
+    })),
+    stats: {
+      nodes: result.nodes,
+      elapsedMs: result.elapsedMs,
+      nps: result.elapsedMs > 0 ? Math.round(result.nodes * 1000 / result.elapsedMs) : 0,
+      depthReached: result.depthReached,
+    },
+  };
+}
+
+export async function analyzePositionWithEngine(
+  engine: ChessEngine,
+  fen: string,
+  maxTimeMs: number,
+  history?: PositionInput,
+): Promise<AnalyzeResponse | null> {
+  const request: AnalyzeRequest = {
+    mode: 'analyze',
+    requestId: nextRequestId(),
+    gameId: 0,
+    fen,
+    maxTimeMs,
+    ...(history ? { history } : {}),
+  };
+  const result = await engine.analyze({
+    requestId: request.requestId,
+    gameId: request.gameId,
+    fen,
+    maxTimeMs,
+    ...(history ? { history } : {}),
+  });
+  return result ? toWorkerAnalysis(result, request) : null;
+}
 
 let worker: Worker | null = null;
 
@@ -151,14 +199,12 @@ export async function analyzeGame(
   for (let ply = 0; ply < total; ply++) {
     if (cancelled.value) return null;
     const fen = fens[ply];
-    const response = await requestAnalysis(
-      engine,
-      fen,
-      maxTimeMs,
-      positionHistory
-        ? { baseFen: positionHistory.baseFen, moves: positionHistory.moves.slice(0, ply) }
-        : undefined,
-    );
+    const history = positionHistory
+      ? { baseFen: positionHistory.baseFen, moves: positionHistory.moves.slice(0, ply) }
+      : undefined;
+    const response = engineAdapter
+      ? await analyzePositionWithEngine(engineAdapter, fen, maxTimeMs, history)
+      : await requestAnalysis(worker!, fen, maxTimeMs, history);
     if (cancelled.value) return null;
     if (!response) return null;
 
@@ -206,14 +252,12 @@ export async function analyzeGame(
         .moves({ verbose: true })
         .some((m) => m.captured && (PIECE_MATERIAL[m.captured] ?? 0) - capturedByPlayed >= 150);
       if (riskyCapture) {
-        const reply = await requestAnalysis(
-          engine,
-          fens[ply + 1],
-          maxTimeMs,
-          positionHistory
-            ? { baseFen: positionHistory.baseFen, moves: positionHistory.moves.slice(0, ply + 1) }
-            : undefined,
-        );
+        const replyHistory = positionHistory
+          ? { baseFen: positionHistory.baseFen, moves: positionHistory.moves.slice(0, ply + 1) }
+          : undefined;
+        const reply = engineAdapter
+          ? await analyzePositionWithEngine(engineAdapter, fens[ply + 1], maxTimeMs, replyHistory)
+          : await requestAnalysis(worker!, fens[ply + 1], maxTimeMs, replyHistory);
         const replySan = reply?.moves[0]?.san;
         const replyMove = replySan
           ? after.moves({ verbose: true }).find((m) => m.san === replySan)
