@@ -12,7 +12,7 @@ import { SettingsPanel } from './components/SettingsPanel';
 import { HistoryPanel, type SavedGame } from './components/HistoryPanel';
 import { CoachReportModal } from './components/CoachReportModal';
 import { CoachPanel } from './components/CoachPanel';
-import { analyzeGame, getWorker, requestAnalysis, type GameReport } from './coach/analysis';
+import { analyzeGame, analyzePositionWithEngine, type GameReport } from './coach/analysis';
 import {
   selectExercises,
   evaluateAttempt,
@@ -223,6 +223,9 @@ function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
 
 export default function App() {
   const game = useChessGame();
+  const engineManagerRef = useRef<ReturnType<typeof createEngineManager> | null>(null);
+  if (!engineManagerRef.current) engineManagerRef.current = createEngineManager();
+  const engineManager = engineManagerRef.current;
   const developmentFaultMode = import.meta.env.DEV ? getDevelopmentFaultMode() : null;
   const [orientation, setOrientation] = useState<'white' | 'black'>('white');
   const [selected, setSelected] = useState<Square | null>(null);
@@ -328,6 +331,7 @@ export default function App() {
       cancelled,
       undefined,
       game.history,
+      engineManager.resolve('custom', 'analysis'),
     )
       .then((r) => {
         if (cancelled.value) return;
@@ -444,11 +448,6 @@ export default function App() {
     if (game.result) setShowResultModal(true);
   }, [game.result]);
 
-  // The manager is the composition root: callers receive an engine rather
-  // than constructing workers. Gameplay and analysis resolve separate clients.
-  const engineManagerRef = useRef<ReturnType<typeof createEngineManager> | null>(null);
-  if (!engineManagerRef.current) engineManagerRef.current = createEngineManager();
-  const engineManager = engineManagerRef.current;
   const activeBotAbortRef = useRef<AbortController | null>(null);
   // The operation ID cancels the whole logical turn; every worker attempt also
   // gets a distinct request ID, even when its FEN is identical.
@@ -1095,10 +1094,12 @@ export default function App() {
     setExerciseLastMove({ from, to });
     setExerciseFen(board.fen());
 
-    const engine = getWorker();
-    const response = engine
-      ? await requestAnalysis(engine, exercise.fenBefore, ATTEMPT_ANALYZE_MS)
-      : null;
+    const analysisEngine = engineManager.resolve('custom', 'analysis');
+    const response = await analyzePositionWithEngine(
+      analysisEngine,
+      exercise.fenBefore,
+      ATTEMPT_ANALYZE_MS,
+    );
 
     // The user navigated away / a new game started while the engine was thinking.
     if (attemptTokenRef.current !== token) return;
