@@ -47,7 +47,7 @@ import {
   recoverBotMove,
   requestForAttempt,
   retryBudgetFromClock,
-  WORKER_TIMEOUT_GRACE_MS,
+  type RecoveryAttemptResponse,
 } from './engine/recovery';
 import { WorkerRequestError } from './engine/workerClient';
 import { createEngineManager } from './engine/engineFactory';
@@ -545,33 +545,56 @@ export default function App() {
         }
         const engine = engineManager.resolve('custom', 'gameplay');
         const result = await engine.play({ ...request, signal: controller.signal });
-        const response = result.outcome === 'terminal'
-          ? {
-              ...request,
-              type: 'terminal' as const,
-              mode: 'play' as const,
-              engine: 'custom' as const,
-              reason: 'no-legal-moves' as const,
-            }
-          : {
-              ...request,
-              type: 'move' as const,
-              mode: 'play' as const,
-              engine: 'custom' as const,
-              outcome: result.outcome,
-              from: result.move!.from,
-              to: result.move!.to,
-              ...(result.move!.promotion ? { promotion: result.move!.promotion } : {}),
-              stats: {
-                nodes: result.nodes,
-                elapsedMs: result.elapsedMs,
-                nps: result.elapsedMs > 0 ? Math.round(result.nodes * 1000 / result.elapsedMs) : 0,
-                depthReached: result.depthReached,
-              },
+        let response: RecoveryAttemptResponse;
+        if (result.outcome === 'terminal') {
+          response = {
+            ...request,
+            type: 'terminal',
+            mode: 'play',
+            engine: 'custom',
+            reason: 'no-legal-moves',
+          };
+        } else if (result.outcome === 'searched') {
+          response = {
+            ...request,
+            type: 'move',
+            mode: 'play',
+            engine: 'custom',
+            outcome: 'searched',
+            from: result.move!.from,
+            to: result.move!.to,
+            ...(result.move!.promotion ? { promotion: result.move!.promotion } : {}),
+            stats: {
+              nodes: result.nodes,
+              elapsedMs: result.elapsedMs,
+              nps: result.elapsedMs > 0 ? Math.round(result.nodes * 1000 / result.elapsedMs) : 0,
               depthReached: result.depthReached,
-              iterationCompleted: result.outcome === 'searched',
-              attempt,
-            };
+            },
+            depthReached: result.depthReached,
+            iterationCompleted: true,
+            attempt,
+          };
+        } else {
+          response = {
+            ...request,
+            type: 'move',
+            mode: 'play',
+            engine: 'custom',
+            outcome: 'fallback',
+            from: result.move!.from,
+            to: result.move!.to,
+            ...(result.move!.promotion ? { promotion: result.move!.promotion } : {}),
+            stats: {
+              nodes: result.nodes,
+              elapsedMs: result.elapsedMs,
+              nps: result.elapsedMs > 0 ? Math.round(result.nodes * 1000 / result.elapsedMs) : 0,
+              depthReached: 0,
+            },
+            depthReached: 0,
+            iterationCompleted: false,
+            attempt,
+          };
+        }
         if (
           response.type === 'move' &&
           !isLegalResponseMove(requestFen, response)
