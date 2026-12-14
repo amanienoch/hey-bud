@@ -49,7 +49,9 @@ import {
   retryBudgetFromClock,
   WORKER_TIMEOUT_GRACE_MS,
 } from './engine/recovery';
-import { PlayWorkerClient, WorkerRequestError } from './engine/workerClient';
+import { WorkerRequestError } from './engine/workerClient';
+import { createEngineManager } from './engine/engineFactory';
+import { BOT_REGISTRY } from './engine/botRegistry';
 import {
   MAINLINE_ID,
   appendVariationMove,
@@ -69,16 +71,7 @@ const FILES = 'abcdefgh';
 const HISTORY_KEY = 'chess.history.v1';
 const COACH_REPORT_SCHEMA_VERSION = 1;
 
-const BOTS = [
-  { name: 'Pip', rating: 250 },
-  { name: 'Sprout', rating: 500 },
-  { name: 'Rocky', rating: 800 },
-  { name: 'Blitz', rating: 1100 },
-  { name: 'Vega', rating: 1400 },
-  { name: 'Onyx', rating: 1700 },
-  { name: 'Raptor', rating: 2000 },
-  { name: 'Maximus', rating: 2200 },
-];
+const BOTS = BOT_REGISTRY;
 
 type Opponent = 'human' | number; // number = bot level 1-8
 
@@ -451,17 +444,11 @@ export default function App() {
     if (game.result) setShowResultModal(true);
   }, [game.result]);
 
-  // One worker client belongs to gameplay only; Coach owns its analysis worker.
-  const botWorkerRef = useRef<PlayWorkerClient | null>(null);
-  if (!botWorkerRef.current) {
-    botWorkerRef.current = new PlayWorkerClient(
-      () =>
-        new Worker(new URL('./engine/chessEngine.worker.ts', import.meta.url), {
-          type: 'module',
-        }),
-    );
-  }
-  const botWorker = botWorkerRef.current;
+  // The manager is the composition root: callers receive an engine rather
+  // than constructing workers. Gameplay and analysis resolve separate clients.
+  const engineManagerRef = useRef<ReturnType<typeof createEngineManager> | null>(null);
+  if (!engineManagerRef.current) engineManagerRef.current = createEngineManager();
+  const engineManager = engineManagerRef.current;
   const activeBotAbortRef = useRef<AbortController | null>(null);
   // The operation ID cancels the whole logical turn; every worker attempt also
   // gets a distinct request ID, even when its FEN is identical.
@@ -469,13 +456,13 @@ export default function App() {
   const gameIdRef = useRef(0);
   const clockRef = useRef(game.clock);
   clockRef.current = game.clock;
-  useEffect(() => () => botWorker.dispose(), [botWorker]);
+  useEffect(() => () => engineManager.dispose(), [engineManager]);
 
   function invalidateBotRequest() {
     botRequestRef.current += 1;
     activeBotAbortRef.current?.abort();
     activeBotAbortRef.current = null;
-    botWorker.dispose();
+    engineManager.dispose('custom');
   }
 
   // The engine moves for `engineColor` whenever it is that side's turn.
@@ -547,7 +534,7 @@ export default function App() {
           throw new WorkerRequestError(`Injected worker failure for attempt ${attempt}.`);
         }
         if (developmentFaultMode === 'crash-retry-succeeds' && attempt === 0) {
-          botWorker.restart();
+          engineManager.dispose('custom');
           throw new WorkerRequestError('Injected worker crash.');
         }
         if (
@@ -557,13 +544,37 @@ export default function App() {
         ) {
           return createDevelopmentIncompleteResponse(request);
         }
-        const response = await botWorker.request(
-          request,
-          budgetMs + WORKER_TIMEOUT_GRACE_MS,
-          controller.signal,
-        );
+        const engine = engineManager.resolve('custom', 'gameplay');
+        const result = await engine.play({ ...request, signal: controller.signal });
+        const response = result.outcome === 'terminal'
+          ? {
+              ...request,
+              type: 'terminal' as const,
+              mode: 'play' as const,
+              engine: 'custom' as const,
+              reason: 'no-legal-moves' as const,
+            }
+          : {
+              ...request,
+              type: 'move' as const,
+              mode: 'play' as const,
+              engine: 'custom' as const,
+              outcome: result.outcome,
+              from: result.move!.from,
+              to: result.move!.to,
+              ...(result.move!.promotion ? { promotion: result.move!.promotion } : {}),
+              stats: {
+                nodes: result.nodes,
+                elapsedMs: result.elapsedMs,
+                nps: result.elapsedMs > 0 ? Math.round(result.nodes * 1000 / result.elapsedMs) : 0,
+                depthReached: result.depthReached,
+              },
+              depthReached: result.depthReached,
+              iterationCompleted: result.outcome === 'searched',
+              attempt,
+            };
         if (response.type === 'error' && response.recoverable) {
-          botWorker.restart();
+          engineManager.dispose('custom');
           throw new WorkerRequestError(response.message);
         }
         if (
