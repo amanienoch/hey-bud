@@ -112,7 +112,7 @@ export class CustomEngineAdapter implements ChessEngine {
     };
     try {
       const response = await this.requestAnalysis(worker, workerRequest, controller.signal);
-      if (!response || response.type === 'error') return null;
+      if (!response) return null;
       return this.normalizeAnalysis(response);
     } finally {
       this.pendingAnalysis.delete(request.requestId);
