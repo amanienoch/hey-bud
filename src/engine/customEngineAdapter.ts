@@ -5,7 +5,7 @@ import {
   type AnalyzeResponse,
   type PlayRequest,
 } from './protocol';
-import { PlayWorkerClient } from './workerClient';
+import { PlayWorkerClient, WorkerRequestError } from './workerClient';
 import type {
   ChessEngine,
   EngineAnalysisRequest,
@@ -66,9 +66,7 @@ export class CustomEngineAdapter implements ChessEngine {
       };
     }
     if (response.type === 'error') {
-      const error = new Error(response.message);
-      error.name = 'CustomEngineWorkerError';
-      throw error;
+      throw new WorkerRequestError(response.message, response.recoverable);
     }
     return {
       engine: this.identity,
