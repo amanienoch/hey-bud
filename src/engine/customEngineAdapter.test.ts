@@ -69,6 +69,15 @@ describe('CustomEngineAdapter', () => {
       createPlayWorker: () => playWorker as unknown as Worker,
       createAnalysisWorker: () => analysisWorker as unknown as Worker,
     });
+    await adapter.play({
+      requestId: 'play-2',
+      gameId: 1,
+      fen: 'start-position',
+      level: 1,
+      clock: { timed: false, whiteMs: null, blackMs: null },
+      attempt: 0,
+      thinkBudgetMs: 100,
+    });
     const result = await adapter.analyze({
       requestId: 'analysis-1',
       gameId: 1,
@@ -76,7 +85,7 @@ describe('CustomEngineAdapter', () => {
       maxTimeMs: 100,
     });
     expect(result?.best).toEqual({ from: 'e2', to: 'e4' });
-    expect(result?.lines[0].score).toBe(24);
+    expect(result?.lines.at(0)?.score).toBe(24);
     adapter.dispose();
     expect(playWorker.terminated).toBe(true);
     expect(analysisWorker.terminated).toBe(true);
