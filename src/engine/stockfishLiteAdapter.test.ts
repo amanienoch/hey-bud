@@ -131,6 +131,23 @@ describe('StockfishLiteAdapter', () => {
     adapter.dispose();
   });
 
+  it('rejects a supplied history that does not reconstruct the requested FEN', async () => {
+    const worker = new FakeStockfishWorker();
+    const adapter = new StockfishLiteAdapter(() => worker as unknown as Worker);
+    await expect(adapter.analyze({
+      requestId: 'analysis-history-mismatch',
+      gameId: 1,
+      fen: startFen,
+      maxTimeMs: 100,
+      history: {
+        baseFen: startFen,
+        moves: [{ from: 'e2', to: 'e4' }],
+      },
+    })).rejects.toThrow('mismatched or invalid position history');
+    expect(worker.commands).toHaveLength(0);
+    adapter.dispose();
+  });
+
   it('returns terminal without starting a search when there are no legal moves', async () => {
     const worker = new FakeStockfishWorker();
     const adapter = new StockfishLiteAdapter(() => worker as unknown as Worker);
