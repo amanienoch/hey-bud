@@ -1,6 +1,6 @@
 # Phase 2 — Stockfish Lite Integration
 
-Status: implementation in progress on `feat/stockfish-lite-phase-two`, stacked on Phase 1.
+Status: implementation complete on `feat/stockfish-lite-phase-two`, stacked on Phase 1. CI passed; manual browser validation remains.
 
 ## Pinned runtime
 
