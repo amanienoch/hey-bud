@@ -342,7 +342,7 @@ export async function analyzeGame(
     },
     opening: detectOpening(sanHistory),
     analysisStatus: 'complete',
-    analysisSchemaVersion: 2,
+    analysisSchemaVersion: 3,
     engine: engineAdapter?.identity.id ?? 'custom',
     engineVersion: engineAdapter?.identity.version ?? 'hey-bud-custom',
     createdAt: Date.now(),
