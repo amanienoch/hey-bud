@@ -11,12 +11,12 @@ Status: implementation in progress on `feat/stockfish-lite-phase-two`, stacked o
 - Runtime assets: `stockfish-19-lite-single.js` and
   `stockfish-19-lite-single.wasm` only.
 - The Lite single-threaded build is approximately 1.7 MB and does not require
-  SharedArrayBuffer, COOP, or COEP headers. The package's other engine builds
-  are not copied into the application output.
+  SharedArrayBuffer, COOP, or COEP headers. The other engine variants
+  are not downloaded or copied into the application output.
 
 The release URL is pinned exactly. A build-time preparation script downloads
 only the two Lite assets (and license text) into `public/engines/`, checking
-the published byte sizes. It does not install the release assets, so the other
+the published byte sizes. It does not install the npm package, so the other
 large Stockfish variants are never downloaded. Once prepared, the app does not
 contact a CDN at runtime.
 
@@ -67,8 +67,8 @@ reports from the previous scoring contract are not reused.
 
 ## Licensing and source
 
-Stockfish.js engine code is GPLv3. The exact npm package is pinned and its
-`Copying.txt` license is copied into the generated public engine directory.
+Stockfish.js engine code is GPLv3. The exact release is pinned and its
+`Copying.txt` license is downloaded into the generated public engine directory.
 The project documents the upstream source and build references. Distribution
 of the combined Hey Bud application with this GPL engine requires a deliberate
 license/compliance review before release; this integration is not a legal
