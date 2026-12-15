@@ -8,7 +8,7 @@ Play a friend locally, challenge one of the built-in bots, review a finished gam
 
 - **Play chess** — play human-vs-human on the same device or take on a computer opponent.
 - **Built-in opponents** — a progression of eight bots, from **Pip** to **Maximus**, with different playing strengths.
-- **Custom chess engine** — a Web Worker runs the app's search engine away from the UI thread. Its search includes negamax, alpha-beta pruning, quiescence search, and positional evaluation.
+- **Chess engines** — Pip through Raptor use Hey Bud's custom Web Worker engine; Maximus and AI Coach use Stockfish 19 Lite in a local WebAssembly worker. The Lite runtime is downloaded from the app itself, not a third-party CDN.
 - **Game review** — revisit played games and inspect the moves and positions.
 - **AI Coach** — get a post-game performance review with accuracy and centipawn-loss-based move grading, opening information, move comments, and a report.
 - **Practice mistakes** — return to positions from a game and try to find a better continuation.
@@ -22,7 +22,7 @@ Play a friend locally, challenge one of the built-in bots, review a finished gam
 - [Vite](https://vite.dev/)
 - [chess.js](https://github.com/jhlywa/chess.js) for chess rules and move handling
 - [react-chessboard](https://github.com/Clariity/react-chessboard) for the chessboard UI
-- Web Workers for background engine computation
+- Web Workers and WebAssembly for background engine computation
 - [Vitest](https://vitest.dev/) for tests and engine benchmarks
 
 ## Getting started
@@ -52,6 +52,8 @@ Start the development server:
 ```bash
 npm run dev
 ```
+
+On the first development or production build, Hey Bud fetches the pinned Stockfish Lite JavaScript/WASM files and GPL license text from the Stockfish.js v19.0.2 release into `public/engines/`. These generated files are cached locally and are not downloaded again when their expected sizes match. The running app loads the engine from its own origin; it does not use a runtime CDN.
 
 Vite will print the local address to open in your browser.
 
@@ -85,7 +87,7 @@ Hey Bud is currently a **client-side application**:
 
 1. React renders the interface and manages the interactive app experience.
 2. `chess.js` handles legal chess moves and game-state rules.
-3. The custom engine runs in a Web Worker so deeper searches do not block normal interface interactions.
+3. The custom engine and Stockfish Lite run in dedicated Web Workers so search does not block normal interface interactions. Stockfish Lite is loaded lazily when the relevant feature is first used.
 4. Game settings and saved history persist in the browser's local storage.
 
 The app uses these local-storage keys:
@@ -112,7 +114,7 @@ For code changes, create a focused branch and open a pull request describing the
 
 ## License
 
-No license has been added yet. Unless a license is explicitly included in this repository, the code is not granted an open-source license for reuse or redistribution.
+Hey Bud's original application code has no project-wide license yet. The bundled Stockfish.js engine is separately licensed under GPLv3; its license is included in the built app at `/engines/Copying.txt`. See `docs/licenses/stockfish.md` before redistributing a build that includes Stockfish.
 
 ---
 

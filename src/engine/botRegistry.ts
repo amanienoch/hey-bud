@@ -34,7 +34,7 @@ export const BOT_REGISTRY: readonly BotDefinition[] = [
   { id: 'vega', level: 5, name: 'Vega', rating: 1400, engine: 'custom', search: { maxDepth: 3, noiseCp: 35, blunderChance: 0.05 }, personality: { aggression: 0.55, caution: 0.55, complexity: 0.5, profile: 'balanced' }, availability: 'available' },
   { id: 'onyx', level: 6, name: 'Onyx', rating: 1700, engine: 'custom', search: { maxDepth: 3, noiseCp: 15, blunderChance: 0 }, personality: { aggression: 0.45, caution: 0.7, complexity: 0.65, profile: 'positional' }, availability: 'available' },
   { id: 'raptor', level: 7, name: 'Raptor', rating: 2000, engine: 'custom', search: { maxDepth: 3, noiseCp: 5, blunderChance: 0 }, personality: { aggression: 0.65, caution: 0.65, complexity: 0.75, profile: 'tactical' }, availability: 'available' },
-  { id: 'maximus', level: 8, name: 'Maximus', rating: 2200, engine: 'custom', targetEngine: 'stockfish-lite', search: { maxDepth: 4, noiseCp: 0, blunderChance: 0 }, personality: { aggression: 0.7, caution: 0.85, complexity: 0.9, profile: 'precise' }, availability: 'available' },
+  { id: 'maximus', level: 8, name: 'Maximus', rating: 2200, engine: 'stockfish-lite', search: { maxDepth: 4, noiseCp: 0, blunderChance: 0 }, personality: { aggression: 0.7, caution: 0.85, complexity: 0.9, profile: 'precise' }, availability: 'available' },
 ] as const;
 
 export const MAXIMUS_MAXIMUM = {

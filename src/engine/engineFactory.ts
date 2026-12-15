@@ -1,5 +1,6 @@
 import { CustomEngineAdapter } from './customEngineAdapter';
 import { EngineManager } from './engineManager';
+import { StockfishLiteAdapter } from './stockfishLiteAdapter';
 
 export function createEngineManager(): EngineManager {
   const manager = new EngineManager();
@@ -7,7 +8,7 @@ export function createEngineManager(): EngineManager {
     createPlayWorker: () => new Worker(new URL('./chessEngine.worker.ts', import.meta.url), { type: 'module' }),
     createAnalysisWorker: () => new Worker(new URL('./chessEngine.worker.ts', import.meta.url), { type: 'module' }),
   }));
-  // Stockfish providers are intentionally registered in Phase 2, when their
-  // licensed runtime assets are added. Missing providers fail explicitly.
+  manager.register('stockfish-lite', () => new StockfishLiteAdapter());
+  // Full Stockfish is intentionally not registered until Phase 3.
   return manager;
 }

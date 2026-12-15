@@ -15,10 +15,10 @@ describe('bot registry', () => {
     ]);
   });
 
-  it('keeps Maximus on the existing custom provider until Lite is integrated', () => {
+  it('assigns only Maximus to Stockfish Lite and preserves the custom search profile', () => {
     const maximus = getBotByLevel(8);
-    expect(maximus?.engine).toBe('custom');
-    expect(maximus?.targetEngine).toBe('stockfish-lite');
+    expect(BOT_REGISTRY.slice(0, 7).every((bot) => bot.engine === 'custom')).toBe(true);
+    expect(maximus?.engine).toBe('stockfish-lite');
     expect(maximus?.search).toEqual({ maxDepth: 4, noiseCp: 0, blunderChance: 0 });
   });
 

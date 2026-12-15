@@ -30,6 +30,8 @@ export type EnginePlayRequest = EngineRequestIdentity & {
 export type EngineAnalysisRequest = EngineRequestIdentity & {
   maxTimeMs: number;
   multiPv?: number;
+  /** Optional root moves restriction, used to score a played move precisely. */
+  searchMoves?: UciMove[];
 };
 
 export type EnginePlayResult =

@@ -8,7 +8,9 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 0.0.0.0",
     "bench:engine": "vitest run src/engine/search.bench.test.ts",
-    "bench:strength": "vitest run -c vitest.benchmark.config.ts --pool=threads --no-file-parallelism --silent=false"
+    "bench:strength": "vitest run -c vitest.benchmark.config.ts --pool=threads --no-file-parallelism --silent=false",
+    "predev": "node scripts/prepare-stockfish-assets.mjs",
+    "prebuild": "node scripts/prepare-stockfish-assets.mjs"
   },
   "dependencies": {
     "@vitejs/plugin-react": "^4.3.4",
