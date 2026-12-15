@@ -14,9 +14,11 @@ Status: implementation in progress on `feat/stockfish-lite-phase-two`, stacked o
   SharedArrayBuffer, COOP, or COEP headers. The package's other engine builds
   are not copied into the application output.
 
-The package is pinned exactly, not with a semver range. A build-time copy script
-places only the Lite worker and matching WASM beside each other under
-`public/engines/`; the application does not contact a CDN at runtime.
+The release URL is pinned exactly. A build-time preparation script downloads
+only the two Lite assets (and license text) into `public/engines/`, checking
+the published byte sizes. It does not install the release assets, so the other
+large Stockfish variants are never downloaded. Once prepared, the app does not
+contact a CDN at runtime.
 
 ## Architecture
 
