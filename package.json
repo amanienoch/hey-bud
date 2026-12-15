@@ -9,8 +9,8 @@
     "preview": "vite preview --host 0.0.0.0",
     "bench:engine": "vitest run src/engine/search.bench.test.ts",
     "bench:strength": "vitest run -c vitest.benchmark.config.ts --pool=threads --no-file-parallelism --silent=false",
-    "predev": "node scripts/copy-stockfish-assets.mjs",
-    "prebuild": "node scripts/copy-stockfish-assets.mjs"
+    "predev": "node scripts/prepare-stockfish-assets.mjs",
+    "prebuild": "node scripts/prepare-stockfish-assets.mjs"
   },
   "dependencies": {
     "@vitejs/plugin-react": "^4.3.4",
@@ -25,8 +25,7 @@
     "@types/react": "^19.0.2",
     "@types/react-dom": "^19.0.2",
     "@vitest/ui": "^5.0.2",
-    "vitest": "^5.0.2",
-    "stockfish": "19.0.2"
+    "vitest": "^5.0.2"
   },
   "allowScripts": {
     "esbuild@0.25.12": true
