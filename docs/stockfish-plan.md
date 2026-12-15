@@ -1,6 +1,6 @@
 # Stockfish Integration Plan
 
-Status: Phase 1 is implemented. Phase 2 Stockfish Lite is implemented on `feat/stockfish-lite-phase-two`; CI and browser validation remain.
+Status: Phase 1 is implemented. Phase 2 Stockfish Lite is implemented on `feat/stockfish-lite-phase-two`; CI passes and manual browser validation remains.
 
 ## Locked product decisions
 
