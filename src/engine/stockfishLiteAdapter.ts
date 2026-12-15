@@ -50,6 +50,7 @@ type ActiveSearch = {
   stopTimer?: ReturnType<typeof setTimeout>;
   cancelled: boolean;
   abort?: () => void;
+  signal?: AbortSignal;
 };
 
 function uciMove(move: UciMove): string {
@@ -256,12 +257,14 @@ export class StockfishLiteAdapter implements ChessEngine {
     if (this.readyPromise) return this.readyPromise;
     const worker = this.getWorker();
     this.readyPromise = (async () => {
-      await this.waitForLine((line) => line === 'uciok', HANDSHAKE_TIMEOUT_MS);
+      const uciOk = this.waitForLine((line) => line === 'uciok', HANDSHAKE_TIMEOUT_MS);
       worker.postMessage('uci');
-      await this.waitForLine((line) => line === 'readyok', HANDSHAKE_TIMEOUT_MS);
+      await uciOk;
       worker.postMessage('setoption name Hash value 16');
       worker.postMessage('setoption name MultiPV value 1');
+      const readyOk = this.waitForLine((line) => line === 'readyok', HANDSHAKE_TIMEOUT_MS);
       worker.postMessage('isready');
+      await readyOk;
     })().catch((error) => {
       this.resetWorker(error instanceof Error ? error : new Error('Stockfish initialization failed.'));
       throw error;
@@ -308,8 +311,9 @@ export class StockfishLiteAdapter implements ChessEngine {
 
     if (this.lastGameId !== input.gameId) {
       worker.postMessage('ucinewgame');
+      const readyOk = this.waitForLine((line) => line === 'readyok', HANDSHAKE_TIMEOUT_MS);
       worker.postMessage('isready');
-      await this.waitForLine((line) => line === 'readyok', HANDSHAKE_TIMEOUT_MS);
+      await readyOk;
       this.lastGameId = input.gameId;
     }
 
@@ -327,16 +331,21 @@ export class StockfishLiteAdapter implements ChessEngine {
           this.resetWorker(new WorkerRequestError('Stockfish search timed out.'));
         }, Math.max(10_000, input.maxTimeMs + 5_000)),
         cancelled: false,
+        signal: input.signal,
       };
       const abort = () => this.stopActiveSearch();
       active.abort = abort;
       this.active = active;
       input.signal?.addEventListener('abort', abort, { once: true });
-      worker.postMessage(position);
       const searchMoves = input.searchMoves?.length
         ? `searchmoves ${input.searchMoves.map(uciMove).join(' ')} `
         : '';
-      worker.postMessage(`go ${searchMoves}movetime ${Math.max(1, Math.floor(input.maxTimeMs))}`);
+      try {
+        worker.postMessage(position);
+        worker.postMessage(`go ${searchMoves}movetime ${Math.max(1, Math.floor(input.maxTimeMs))}`);
+      } catch (error) {
+        this.resetWorker(error instanceof Error ? error : new WorkerRequestError('Stockfish command failed.'));
+      }
     });
   }
 
@@ -414,6 +423,7 @@ export class StockfishLiteAdapter implements ChessEngine {
     if (!this.active) return;
     clearTimeout(this.active.timer);
     if (this.active.stopTimer) clearTimeout(this.active.stopTimer);
+    this.active.signal?.removeEventListener('abort', this.active.abort!);
     this.active.abort = undefined;
     this.active = null;
   }
