@@ -42,7 +42,6 @@ type ActiveSearch = {
   requestId: string;
   fen: string;
   startedAt: number;
-  maxTimeMs: number;
   info: Map<number, ParsedInfo>;
   resolve: (result: EngineAnalysisResult) => void;
   reject: (error: Error) => void;
@@ -151,6 +150,7 @@ export class StockfishLiteAdapter implements ChessEngine {
   private active: ActiveSearch | null = null;
   private queue: Promise<void> = Promise.resolve();
   private lastGameId: number | null = null;
+  private disposed = false;
 
   constructor(private readonly createWorker: () => Worker = createStockfishLiteWorker) {}
 
@@ -220,6 +220,7 @@ export class StockfishLiteAdapter implements ChessEngine {
   }
 
   dispose(): void {
+    this.disposed = true;
     const error = new WorkerRequestError('Stockfish worker was disposed.', false);
     this.active?.reject(error);
     this.clearActive();
@@ -237,7 +238,11 @@ export class StockfishLiteAdapter implements ChessEngine {
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(operation, operation);
+    const run = async () => {
+      if (this.disposed) throw new WorkerRequestError('Stockfish adapter is disposed.', false);
+      return operation();
+    };
+    const result = this.queue.then(run, run);
     this.queue = result.then(() => undefined, () => undefined);
     return result;
   }
@@ -254,6 +259,7 @@ export class StockfishLiteAdapter implements ChessEngine {
   }
 
   private async ensureReady(): Promise<void> {
+    if (this.disposed) throw new WorkerRequestError('Stockfish adapter is disposed.', false);
     if (this.readyPromise) return this.readyPromise;
     const worker = this.getWorker();
     this.readyPromise = (async () => {
@@ -316,6 +322,7 @@ export class StockfishLiteAdapter implements ChessEngine {
       await readyOk;
       this.lastGameId = input.gameId;
     }
+    if (input.signal?.aborted) throw new WorkerRequestError('Stockfish search was cancelled.', false);
 
     return new Promise((resolve, reject) => {
       const startedAt = performance.now();
@@ -323,7 +330,6 @@ export class StockfishLiteAdapter implements ChessEngine {
         requestId: input.requestId,
         fen: input.fen,
         startedAt,
-        maxTimeMs: input.maxTimeMs,
         info: new Map(),
         resolve,
         reject,
