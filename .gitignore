@@ -3,3 +3,8 @@ dist/
 *.log
 coach-bundle/
 
+
+# Generated Stockfish Lite runtime assets (prepared before dev/build)
+public/engines/stockfish-19-lite-single.js
+public/engines/stockfish-19-lite-single.wasm
+public/engines/Copying.txt
