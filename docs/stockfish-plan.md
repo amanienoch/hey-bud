@@ -1,9 +1,6 @@
 # Stockfish Integration Plan
 
-Status: Phase 1 architecture foundation is implemented on
-`feat/engine-architecture-phase-one`. Stockfish itself is **not yet bundled or
-registered**. This is deliberate: the provider contract and application
-integration must be validated before adding large third-party runtime assets.
+Status: Phase 1 architecture is implemented. Phase 2 Stockfish Lite integration is in progress on `feat/stockfish-lite-phase-two`.
 
 ## Locked product decisions
 
@@ -42,24 +39,15 @@ integration must be validated before adding large third-party runtime assets.
 - Existing worker protocol validation, request identity, legal-move checks,
   recovery, and Maximus search protections remain in place.
 
-## Phase 2 — Stockfish Lite
+## Phase 2 — Stockfish Lite (implementation branch)
 
-1. Select and pin a specific Stockfish Lite web build and its exact source
-   revision. Prefer a single-threaded WASM build to avoid COOP/COEP deployment
-   requirements.
-2. Add the UCI worker adapter behind `ChessEngine`; do not expose UCI to
-   React components or Coach.
-3. Parse `uciok`, `readyok`, `info`, and `bestmove` defensively. Enforce
-   one active search per Stockfish worker; send `stop` before replacing a
-   search and ignore stale request identities.
-4. Normalize centipawn and mate scores into the Coach scoring convention.
-   MultiPV, principal variations, depth, nodes, and elapsed time should be
-   normalized into the common result model.
-5. Run Lite as Maximus only after adapter, gameplay, Coach, cancellation,
-   offline, memory, and browser validation passes. Update the registry's
-   active provider from `custom` to `stockfish-lite` in that migration.
-6. Keep the custom engine for Pip–Raptor and as a separately selectable Coach
-   provider if desired.
+The selected build is Stockfish.js 19.0.2 Lite single-threaded. The adapter,
+asset-copy script, provider registration, Maximus routing, and Coach constrained
+root-move scoring are being implemented in `feat/stockfish-lite-phase-two`.
+The exact details and validation status are tracked in `docs/stockfish-phase-two.md`.
+
+Before merge, the branch must pass CI and a browser smoke test for first-load
+WASM, offline reload, gameplay, Coach, Practice Mistakes, and cancellation.
 
 ## Phase 3 — Maximus Maximum (Full)
 
