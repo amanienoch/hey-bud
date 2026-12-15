@@ -51,7 +51,7 @@ import {
 } from './engine/recovery';
 import { WorkerRequestError } from './engine/workerClient';
 import { createEngineManager } from './engine/engineFactory';
-import { BOT_REGISTRY } from './engine/botRegistry';
+import { BOT_REGISTRY, getBotByLevel } from './engine/botRegistry';
 import {
   MAINLINE_ID,
   appendVariationMove,
@@ -69,7 +69,7 @@ import {
 
 const FILES = 'abcdefgh';
 const HISTORY_KEY = 'chess.history.v1';
-const COACH_REPORT_SCHEMA_VERSION = 2;
+const COACH_REPORT_SCHEMA_VERSION = 3;
 
 const BOTS = BOT_REGISTRY;
 
@@ -331,7 +331,7 @@ export default function App() {
       cancelled,
       undefined,
       game.history,
-      engineManager.resolve('custom', 'analysis'),
+      engineManager.resolve('stockfish-lite', 'analysis'),
     )
       .then((r) => {
         if (cancelled.value) return;
@@ -411,6 +411,7 @@ export default function App() {
   }, [report, game.result, game.positions, opponent, humanColor]);
 
   const botLevel = typeof opponent === 'number' ? opponent : null;
+  const botEngineId = botLevel !== null ? getBotByLevel(botLevel)?.engine ?? 'custom' : 'custom';
   const botName = botLevel !== null ? BOTS[botLevel - 1].name : null;
   // Active interactive exercise (declared early: bot/review logic below depends on it)
   const currentExercise =
@@ -463,7 +464,7 @@ export default function App() {
     botRequestRef.current += 1;
     activeBotAbortRef.current?.abort();
     activeBotAbortRef.current = null;
-    engineManager.dispose('custom', 'gameplay');
+    engineManager.dispose(botEngineId, 'gameplay');
   }
 
   // The engine moves for `engineColor` whenever it is that side's turn.
@@ -535,7 +536,7 @@ export default function App() {
           throw new WorkerRequestError(`Injected worker failure for attempt ${attempt}.`);
         }
         if (developmentFaultMode === 'crash-retry-succeeds' && attempt === 0) {
-          engineManager.dispose('custom', 'gameplay');
+          engineManager.dispose(botEngineId, 'gameplay');
           throw new WorkerRequestError('Injected worker crash.');
         }
         if (
@@ -545,7 +546,7 @@ export default function App() {
         ) {
           return createDevelopmentIncompleteResponse(request);
         }
-        const engine = engineManager.resolve('custom', 'gameplay');
+        const engine = engineManager.resolve(botEngineId, 'gameplay');
         const result = await engine.play({ ...request, signal: controller.signal });
         let response: RecoveryAttemptResponse;
         if (result.outcome === 'terminal') {
@@ -553,7 +554,7 @@ export default function App() {
             ...request,
             type: 'terminal',
             mode: 'play',
-            engine: 'custom',
+            engine: result.engine.id,
             reason: 'no-legal-moves',
           };
         } else if (result.outcome === 'searched') {
@@ -561,7 +562,7 @@ export default function App() {
             ...request,
             type: 'move',
             mode: 'play',
-            engine: 'custom',
+            engine: result.engine.id,
             outcome: 'searched',
             from: result.move.from,
             to: result.move.to,
@@ -601,7 +602,7 @@ export default function App() {
           response.type === 'move' &&
           !isLegalResponseMove(requestFen, response)
         ) {
-          engineManager.dispose('custom', 'gameplay');
+          engineManager.dispose(botEngineId, 'gameplay');
           throw new WorkerRequestError('Worker returned an illegal move.');
         }
         if (
@@ -652,9 +653,8 @@ export default function App() {
       if (botRequestRef.current === operationId) botRequestRef.current += 1;
       if (activeBotAbortRef.current === controller) activeBotAbortRef.current = null;
       controller.abort();
-      engineManager.dispose('custom', 'gameplay');
     };
-  }, [botLevel, engineColor, game.fen, game.turn, game.result, game.isReviewing, variationTrainingActive]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [botLevel, engineColor, game.fen, game.turn, game.result, game.isReviewing, variationTrainingActive, botEngineId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const bottomColor: Color = orientation === 'white' ? 'w' : 'b';
   const topColor: Color = bottomColor === 'w' ? 'b' : 'w';
@@ -1115,7 +1115,7 @@ export default function App() {
     setExerciseLastMove({ from, to });
     setExerciseFen(board.fen());
 
-    const analysisEngine = engineManager.resolve('custom', 'analysis');
+    const analysisEngine = engineManager.resolve('stockfish-lite', 'analysis');
     const response = await analyzePositionWithEngine(
       analysisEngine,
       exercise.fenBefore,
