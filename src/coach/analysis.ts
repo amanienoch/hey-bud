@@ -2,7 +2,7 @@ import { Chess } from 'chess.js';
 import { gradeFor, accuracyFromMoves, gradeCounts, type Grade } from './grades';
 import { commentFor } from './commentary';
 import { detectOpening } from './openings';
-import type { PositionInput } from '../game/core';
+import type { PositionInput, UciMove } from '../game/core';
 import type { ChessEngine, EngineAnalysisResult, EngineId } from '../engine/types';
 import {
   isAnalyzeWorkerResponse,
@@ -60,7 +60,7 @@ function toWorkerAnalysis(result: EngineAnalysisResult, request: AnalyzeRequest)
     fen: request.fen,
     type: 'analysis',
     mode: 'analyze',
-    engine: 'custom',
+    engine: result.engine.id,
     best: result.best ? { from: result.best.from, to: result.best.to } : null,
     moves: result.lines.map((line) => ({
       ...line.move,
@@ -82,6 +82,7 @@ export async function analyzePositionWithEngine(
   maxTimeMs: number,
   history?: PositionInput,
   signal?: AbortSignal,
+  searchMoves?: UciMove[],
 ): Promise<AnalyzeResponse | null> {
   const request: AnalyzeRequest = {
     mode: 'analyze',
@@ -98,6 +99,7 @@ export async function analyzePositionWithEngine(
     maxTimeMs,
     ...(history ? { history } : {}),
     ...(signal ? { signal } : {}),
+    ...(searchMoves ? { searchMoves } : {}),
   });
   return result ? toWorkerAnalysis(result, request) : null;
 }
@@ -219,7 +221,7 @@ export async function analyzeGame(
       ? response.moves.find((m) => m.from === response.best?.from && m.to === response.best?.to)
       : undefined;
     const bestScore = bestMove?.score ?? response.moves[0]?.score ?? 0;
-    const playedEntry = playedMove
+    let playedEntry = playedMove
       ? response.moves.find(
           (m) =>
             m.from === playedMove.from &&
@@ -227,6 +229,25 @@ export async function analyzeGame(
             (m.promotion ?? undefined) === (playedMove.promotion ?? undefined),
         )
       : undefined;
+    // Stockfish's normal single-PV result only contains its best root move.
+    // Ask it to search the played move alone when that move is not in the PV.
+    // The custom engine already returns scores for every legal root move.
+    if (!playedEntry && playedMove && engineAdapter) {
+      const playedOnly = await analyzePositionWithEngine(
+        engineAdapter,
+        fen,
+        maxTimeMs,
+        history,
+        cancelled.controller?.signal,
+        [{
+          from: playedMove.from,
+          to: playedMove.to,
+          ...(playedMove.promotion ? { promotion: playedMove.promotion } : {}),
+        }],
+      );
+      playedEntry = playedOnly?.moves[0];
+    }
+    if (cancelled.value) return null;
     const scoreAvailable = Boolean(playedEntry && Number.isFinite(playedEntry.score));
     const playedScore = scoreAvailable ? playedEntry!.score : bestScore;
     const cpl =
@@ -321,9 +342,9 @@ export async function analyzeGame(
     },
     opening: detectOpening(sanHistory),
     analysisStatus: 'complete',
-    analysisSchemaVersion: 1,
-    engine: 'custom',
-    engineVersion: 'hey-bud-custom',
+    analysisSchemaVersion: 2,
+    engine: engineAdapter?.identity.id ?? 'custom',
+    engineVersion: engineAdapter?.identity.version ?? 'hey-bud-custom',
     createdAt: Date.now(),
   };
 }
