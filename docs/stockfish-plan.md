@@ -1,6 +1,6 @@
 # Stockfish Integration Plan
 
-Status: Phase 1 architecture is implemented. Phase 2 Stockfish Lite integration is in progress on `feat/stockfish-lite-phase-two`.
+Status: Phase 1 is implemented. Phase 2 Stockfish Lite is implemented on `feat/stockfish-lite-phase-two`; CI and browser validation remain.
 
 ## Locked product decisions
 
@@ -11,8 +11,7 @@ Status: Phase 1 architecture is implemented. Phase 2 Stockfish Lite integration 
   It must fail clearly when Full is unavailable; it must never silently
   downgrade to Lite or the custom engine.
 - The custom engine remains a supported provider and stays in use for
-  Pip–Raptor. It also remains the temporary provider for Maximus until the
-  Lite adapter is implemented and validated.
+  Pip–Raptor. Maximus is served by Stockfish Lite.
 - All bots remain available in the UI. Bot personality is hybrid: a stable
   profile plus numeric behaviour traits.
 - The bot registry is static TypeScript data. No runtime registry service or
@@ -34,16 +33,16 @@ Status: Phase 1 architecture is implemented. Phase 2 Stockfish Lite integration 
   availability.
 - The custom searcher's `LEVELS` are derived from the registry, avoiding a
   second independent set of difficulty values.
-- Gameplay, Coach analysis, and Practice Mistakes now receive their custom
-  engine through the manager.
+- Gameplay, Coach analysis, and Practice Mistakes receive their selected
+  provider through the manager.
 - Existing worker protocol validation, request identity, legal-move checks,
   recovery, and Maximus search protections remain in place.
 
 ## Phase 2 — Stockfish Lite (implementation branch)
 
 The selected build is Stockfish.js 19.0.2 Lite single-threaded. The adapter,
-asset-copy script, provider registration, Maximus routing, and Coach constrained
-root-move scoring are being implemented in `feat/stockfish-lite-phase-two`.
+asset-preparation script, provider registration, Maximus routing, and Coach
+constrained root-move scoring are implemented in `feat/stockfish-lite-phase-two`.
 The exact details and validation status are tracked in `docs/stockfish-phase-two.md`.
 
 Before merge, the branch must pass CI and a browser smoke test for first-load
