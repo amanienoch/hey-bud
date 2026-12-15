@@ -13,9 +13,9 @@ its Stockfish 19 Lite single-threaded WebAssembly build.
 - The matching license text is copied into the built app at
   `/engines/Copying.txt`.
 
-The build-time script copies only the Lite single-threaded JS/WASM pair from
-the pinned npm package. The npm package also contains other engine variants,
-but they are not copied into Hey Bud's production output.
+The build-time script fetches only the Lite single-threaded JS/WASM pair from
+the pinned v19.0.2 GitHub release. The other engine variants are not fetched
+or copied into Hey Bud's production output.
 
 Corresponding source:
 - Stockfish.js source repository and release tag above.
