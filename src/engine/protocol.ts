@@ -1,6 +1,7 @@
 import type { ClockSnapshot, PositionInput } from '../game/core';
 import type { PositionStats, ScoredMove } from './search';
 import { THINK_BUDGET_MS } from './config';
+import type { EngineId } from './types';
 
 export type WorkerIdentity = {
   requestId: string;
@@ -28,7 +29,7 @@ export type RequestMessage = PlayRequest | AnalyzeRequest;
 export type SearchedMoveResponse = WorkerIdentity & {
   type: 'move';
   mode: 'play';
-  engine: 'custom';
+  engine: EngineId;
   outcome: 'searched';
   from: string;
   to: string;
@@ -42,7 +43,7 @@ export type SearchedMoveResponse = WorkerIdentity & {
 export type FallbackMoveResponse = WorkerIdentity & {
   type: 'move';
   mode: 'play';
-  engine: 'custom';
+  engine: EngineId;
   outcome: 'fallback';
   from: string;
   to: string;
@@ -58,7 +59,7 @@ export type BotResponse = SearchedMoveResponse | FallbackMoveResponse;
 export type TerminalResponse = WorkerIdentity & {
   type: 'terminal';
   mode: 'play';
-  engine: 'custom';
+  engine: EngineId;
   reason: 'no-legal-moves';
   attempt: number;
 };
@@ -73,7 +74,7 @@ export type EngineErrorReason =
 export type PlayErrorResponse = WorkerIdentity & {
   type: 'error';
   mode: 'play';
-  engine: 'custom';
+  engine: EngineId;
   reason: EngineErrorReason;
   message: string;
   recoverable: boolean;
@@ -83,7 +84,7 @@ export type PlayErrorResponse = WorkerIdentity & {
 export type AnalyzeResponse = WorkerIdentity & {
   type: 'analysis';
   mode: 'analyze';
-  engine: 'custom';
+  engine: EngineId;
   best: { from: string; to: string } | null;
   moves: ScoredMove[];
   stats: PositionStats;
@@ -92,7 +93,7 @@ export type AnalyzeResponse = WorkerIdentity & {
 export type AnalyzeErrorResponse = WorkerIdentity & {
   type: 'error';
   mode: 'analyze';
-  engine: 'custom';
+  engine: EngineId;
   reason: EngineErrorReason;
   message: string;
   recoverable: boolean;
