@@ -53,6 +53,8 @@ Start the development server:
 npm run dev
 ```
 
+On the first development or production build, Hey Bud fetches the pinned Stockfish Lite JavaScript/WASM files and GPL license text from the Stockfish.js v19.0.2 release into `public/engines/`. These generated files are cached locally and are not downloaded again when their expected sizes match. The running app loads the engine from its own origin; it does not use a runtime CDN.
+
 Vite will print the local address to open in your browser.
 
 ### Production build
