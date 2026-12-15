@@ -128,7 +128,14 @@ function parsePv(fen: string, pv: string[]): { moves: UciMove[]; san: string } |
 }
 
 function positionCommand(fen: string, history?: EngineAnalysisRequest['history']): string {
-  if (!history) return `position fen ${fen}`;
+  if (!history) {
+    try {
+      new Chess(fen);
+    } catch {
+      throw new WorkerRequestError('Stockfish received an invalid FEN position.', false);
+    }
+    return `position fen ${fen}`;
+  }
   const replayed = replayPosition(history);
   if (!replayed || replayed.fen() !== fen) {
     throw new WorkerRequestError('Stockfish rejected mismatched or invalid position history.', false);
@@ -156,7 +163,13 @@ export class StockfishLiteAdapter implements ChessEngine {
 
   play(request: EnginePlayRequest): Promise<EnginePlayResult> {
     return this.enqueue(async () => {
-      const legal = new Chess(request.fen).moves({ verbose: true });
+      let board: Chess;
+      try {
+        board = new Chess(request.fen);
+      } catch {
+        throw new WorkerRequestError('Stockfish received an invalid FEN position.', false);
+      }
+      const legal = board.moves({ verbose: true });
       if (legal.length === 0) {
         return {
           engine: this.identity,
@@ -177,7 +190,6 @@ export class StockfishLiteAdapter implements ChessEngine {
       });
       const move = result.best;
       if (!move) throw new WorkerRequestError('Stockfish returned no legal best move.');
-      const board = new Chess(request.fen);
       try {
         board.move(move);
       } catch {
