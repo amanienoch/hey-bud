@@ -609,7 +609,7 @@ export default function App() {
           response.type === 'terminal' &&
           new Chess(requestFen).moves({ verbose: true }).length !== 0
         ) {
-          engineManager.dispose('custom', 'gameplay');
+          engineManager.dispose(botEngineId, 'gameplay');
           throw new WorkerRequestError('Worker reported a non-terminal position as terminal.');
         }
         return response;
